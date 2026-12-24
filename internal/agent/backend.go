@@ -8,11 +8,24 @@ import (
 	"strings"
 
 	"shmorby/internal/backend"
-	"shmorby/internal/xuuid"
+	"shmorby/internal/secret"
+	"shmorby/internal/util"
 )
 
 type backendTurnResult struct {
 	err error
+}
+
+type localTurnResult struct {
+	reply string
+	err   error
+}
+
+type localTurnMessage struct {
+	event   *AgentEvent
+	delta   string
+	isDelta bool
+	result  *localTurnResult
 }
 
 func (r *REPL) runBackendTurn(
@@ -22,7 +35,7 @@ func (r *REPL) runBackendTurn(
 	onDelta StreamFunc,
 ) (string, error) {
 	if r.Backend == nil {
-		return r.runLocalTurn(ctx, text, onEvent, onDelta)
+		return r.runLocalTurnWithEvents(ctx, text, onEvent, onDelta)
 	}
 	if r.Session == nil {
 		return "", errors.New("backend unavailable")
@@ -56,6 +69,7 @@ func (r *REPL) runBackendTurn(
 		r.Orchestrator.PermFunc = permission
 	}
 
+	secretRequests := r.secretRequests()
 	result := make(chan backendTurnResult, 1)
 	go func() {
 		_, err := r.Backend.SubmitInput(ctx, r.Session.ID(), backend.Input{
@@ -67,6 +81,7 @@ func (r *REPL) runBackendTurn(
 			Model:             r.Model,
 			Override:          r.Override,
 			PermissionHandler: AdaptPermissionHandler(permission),
+			SecretHandler:     r.secretHandler(),
 		})
 		result <- backendTurnResult{err: err}
 	}()
@@ -123,6 +138,8 @@ func (r *REPL) runBackendTurn(
 				}
 				return "", context.Canceled
 			}
+		case req := <-secretRequests:
+			r.handleSecretRequest(req)
 		case done := <-result:
 			gotResult = true
 			if done.err != nil {
@@ -136,6 +153,64 @@ func (r *REPL) runBackendTurn(
 	return reply, nil
 }
 
+// Runs a local turn while keeping prompts and output on the REPL loop.
+func (r *REPL) runLocalTurnWithEvents(
+	ctx context.Context,
+	text string,
+	onEvent AgentEventFunc,
+	onDelta StreamFunc,
+) (string, error) {
+	messages := make(chan localTurnMessage, 128)
+	send := func(msg localTurnMessage) {
+		select {
+		case messages <- msg:
+		case <-ctx.Done():
+		}
+	}
+	var eventCallback AgentEventFunc
+	var deltaCallback StreamFunc
+	if onEvent != nil {
+		eventCallback = func(ev AgentEvent) {
+			event := ev
+			send(localTurnMessage{event: &event})
+		}
+	}
+	if onDelta != nil {
+		deltaCallback = func(delta string) {
+			send(localTurnMessage{delta: delta, isDelta: true})
+		}
+	}
+
+	go func() {
+		reply, err := r.runLocalTurn(
+			ctx, text, eventCallback, deltaCallback,
+		)
+		send(localTurnMessage{
+			result: &localTurnResult{reply: reply, err: err},
+		})
+	}()
+
+	secretRequests := r.secretRequests()
+	for {
+		select {
+		case msg := <-messages:
+			if msg.event != nil && onEvent != nil {
+				onEvent(*msg.event)
+			}
+			if msg.isDelta && onDelta != nil {
+				onDelta(msg.delta)
+			}
+			if msg.result != nil {
+				return msg.result.reply, msg.result.err
+			}
+		case req := <-secretRequests:
+			r.handleSecretRequest(req)
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+}
+
 // Runs a standalone REPL turn when no application backend is injected.
 func (r *REPL) runLocalTurn(
 	ctx context.Context,
@@ -143,6 +218,8 @@ func (r *REPL) runLocalTurn(
 	onEvent AgentEventFunc,
 	onDelta StreamFunc,
 ) (string, error) {
+	ctx = secret.WithHandler(ctx, r.secretHandler())
+
 	permission := r.ToolPermFunc
 	if permission == nil && r.ToolRules != nil {
 		permission = r.toolPermissionFunc
@@ -272,5 +349,5 @@ func copyPermissionResolution(
 }
 
 func newInputID() (string, error) {
-	return xuuid.New()
+	return util.NewUUID()
 }

@@ -6,6 +6,9 @@
 # Backslashes must be escaped:
 #   "C:\\Users\\you\\shmorby\\workdir"
 # See examples/shmorby.yaml for the Unix equivalent.
+# Runtime `/set` and `config set` patch only the selected YAML value;
+# deferred keys report `restart to apply`. Literal secrets require an
+# explicit `/set --save` before the runtime override is persisted.
 #
 # Paths (resolved via internal/xdg/dirs_windows.go):
 #   memory.db   → %LOCALAPPDATA%\shmorby\memory.db
@@ -33,16 +36,22 @@ ollama:
   base_url: http://127.0.0.1:11434
 
 openai:
+  api: auto                  # auto | chat | responses
   api_key: ""
   api_key_env: ""
   base_url: ""
+  platform: openai           # openai | azure
+  auth: ""                   # bearer | api_key (Azure); empty = default
   organization: ""
+  reasoning_effort: ""      # optional global reasoning effort
   timeout: 120
 
 openrouter:
+  api: auto                  # auto | chat | responses
   api_key: ""
 
 opencode_zen:
+  api: auto                  # auto | chat | responses
   api_key: ""
   base_url: ""
 
@@ -62,6 +71,9 @@ tools:
     enabled: true
   sudo:
     enabled: false          # not applicable on Windows; use gsudo if needed
+    auth: passwordless      # only passwordless is accepted on Windows
+    # password_file: ""     # auth: file is rejected on Windows
+    # askpass: ""           # auth: askpass is rejected on Windows
   aws:
     enabled: false
   websearch:
@@ -89,13 +101,31 @@ permission:
   file_write: ask            # code mode: create/overwrite files
   grep: allow                # code mode: search file contents
   interactive: true
+  # Built-in rule presets: destructive, service, package, network,
+  # user, ssh, aws, sudo. Custom rules below run before presets.
   presets: []
+  # Ordered rules for shell, ssh, sudo, and aws commands: first
+  # match wins. Commands are normalized (whitespace, common path
+  # prefixes, env wrappers) before matching; a tool-level deny
+  # always wins. action is allow | ask | deny.
+  # rules:
+  #   - match: "rm -rf *"
+  #     action: deny
+  #     reason: "recursive delete"
   rules: []
 
 # ── Model overrides ────────────
-# Per-model metadata overrides (context_window, max_output_tokens,
-# supports_vision); unset values fall back to provider metadata or
-# the model-name heuristic. See examples/shmorby.yaml for a sample.
+# Per-model metadata overrides. Unset values fall back to provider
+# metadata or the model-name heuristic (conservative). tokenizer_model
+# is reserved: parsed, but not yet used for token counts.
+# models:
+#   gpt-5.6-sol:
+#     context_window: 1050000
+#     max_output_tokens: 128000
+#     reasoning_effort: none # optional per-model override
+#     api: auto              # optional transport override
+#     tokenizer_model: ""   # reserved; parsed but not yet used
+#     supports_vision: true
 models: {}
 
 # ── Code mode ─────────────────
@@ -119,12 +149,20 @@ tui:
   theme: catppuccin-mocha
   glamour:
     enabled: true
+  # Status descriptions are rule-based by default (no model call).
+  # status_model: "off"    # disable status descriptions
+  # status_provider: ""    # empty = use the main model's provider
   nav:
     follow_mode: true
     scroll_lines_per_tick: 5
     history_size: 100
     scroll_acceleration:
       enabled: false
+    # @-reference sources (alias/path). Reserved: parsed, but the
+    # TUI reference engine is not populated with them yet.
+    # references:
+    #   - alias: runbooks
+    #     path: C:/Users/you/runbooks/README.md
     references: []
   # External theme files: each file defines one or more named themes
   # (palettes of hex colors, all 25 roles required). The selected
@@ -153,6 +191,28 @@ memory:
     model: nomic-embed-text
     base_url: ""
     dimensions: 0
+
+# ── MCP servers ────────────────
+# Remote (url) and local (command) servers. Set exactly one of
+# command or url per server. Header values support ${VAR} env
+# substitution, and headers are never logged.
+# mcp:
+#   servers:
+#     db:
+#       command: npx
+#       args:
+#         - "-y"
+#         - "@modelcontextprotocol/server-postgres"
+#         - "postgresql://..."
+#     k8s:
+#       command: docker
+#       args: ["run", "-i", "--rm", "mcp/k8s"]
+#       env:
+#         - "KUBECONFIG=C:/Users/you/.kube/config"
+#     rovo:
+#       url: https://mcp.atlassian.com/v1/mcp
+#       headers:
+#         Authorization: "Basic ${ROVO_EMAIL_TOKEN}"
 
 # ── Context compression ────────
 context:

@@ -799,3 +799,113 @@ func TestValidateAgent_Code(t *testing.T) {
 		t.Fatalf("ValidateAgent(code): %v", err)
 	}
 }
+
+// TestLoad_SudoAuthDefault checks the default auth mode.
+func TestLoad_SudoAuthDefault(t *testing.T) {
+	cfg, err := Load(LoadOptions{
+		SystemConfig:  "/nonexistent-sys-config",
+		UserConfigDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Tools.Sudo.Auth != "passwordless" {
+		t.Fatalf("auth = %q, want passwordless",
+			cfg.Tools.Sudo.Auth)
+	}
+}
+
+// TestLoad_SudoAuthNormalized checks auth is lower-cased on load.
+func TestLoad_SudoAuthNormalized(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	writeConfig(t, path, `
+provider: ollama
+tools:
+  sudo:
+    enabled: true
+    auth: PROMPT
+`)
+
+	cfg, err := Load(LoadOptions{
+		ConfigFile:   path,
+		SystemConfig: "/nonexistent-sys-config",
+	})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Tools.Sudo.Auth != "prompt" {
+		t.Fatalf("auth = %q, want prompt", cfg.Tools.Sudo.Auth)
+	}
+}
+
+// TestValidateSudoAuth_Modes checks mode validation.
+func TestValidateSudoAuth_Modes(t *testing.T) {
+	for _, mode := range []string{
+		"", "passwordless", "prompt", "askpass", "PROMPT",
+	} {
+		if err := ValidateSudoAuthMode(mode); err != nil {
+			t.Errorf("ValidateSudoAuthMode(%q): %v", mode, err)
+		}
+	}
+	if err := ValidateSudoAuthMode("auto"); err == nil {
+		t.Fatal("want error for auto mode")
+	}
+}
+
+// TestValidateSudoAuth_FileRequiresPath checks file auth needs a path.
+func TestValidateSudoAuth_FileRequiresPath(t *testing.T) {
+	err := ValidateSudoAuthConfig("file", "", "", false)
+	if err == nil {
+		t.Fatal("want error for missing password_file")
+	}
+	if err := ValidateSudoAuthConfig("file", "/tmp/pass", "", false); err != nil {
+		t.Fatalf("ValidateSudoAuth: %v", err)
+	}
+	if err := ValidateSudoAuthConfig(
+		"file", "~/pass", "", false,
+	); err != nil {
+		t.Fatalf("ValidateSudoAuth ~/: %v", err)
+	}
+	if err := ValidateSudoAuthConfig(
+		"file", "relative/pass", "", false,
+	); err == nil {
+		t.Fatal("want error for relative password_file")
+	}
+}
+
+// TestValidateSudoAuth_AskpassAbsolute checks relative helpers fail.
+func TestValidateSudoAuth_AskpassAbsolute(t *testing.T) {
+	if err := ValidateSudoAuthConfig(
+		"askpass", "", "helper.sh", false,
+	); err == nil {
+		t.Fatal("want error for relative askpass")
+	}
+	if err := ValidateSudoAuthConfig(
+		"askpass", "", "/tmp/helper.sh", false,
+	); err != nil {
+		t.Fatalf("ValidateSudoAuth: %v", err)
+	}
+}
+
+// TestValidateSudoAuth_FieldValues checks the field-oriented helper.
+func TestValidateSudoAuth_FieldValues(t *testing.T) {
+	if err := ValidateSudoAuth("tools.sudo.auth", "PROMPT"); err != nil {
+		t.Errorf("ValidateSudoAuth auth: %v", err)
+	}
+	if err := ValidateSudoAuth(
+		"tools.sudo.password_file", "/tmp/pass",
+	); err != nil {
+		t.Errorf("ValidateSudoAuth password_file: %v", err)
+	}
+	if err := ValidateSudoAuth(
+		"tools.sudo.askpass", "relative",
+	); err == nil {
+		t.Error("want error for relative askpass")
+	}
+	if err := ValidateSudoAuth(
+		"tools.sudo.auth", "auto",
+	); err == nil {
+		t.Error("want error for auto auth")
+	}
+}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -12,11 +13,14 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 	"shmorby/internal/agent"
 	"shmorby/internal/app"
 	"shmorby/internal/approval"
+	"shmorby/internal/audit"
 	"shmorby/internal/config"
 	"shmorby/internal/execution"
+	"shmorby/internal/herdr"
 	"shmorby/internal/llm"
 	"shmorby/internal/scope"
 	"shmorby/internal/session"
@@ -84,6 +88,15 @@ var (
 				return nil
 			}
 
+			// Capture resume paths before openRootSession can chdir.
+			herdrOpts := herdr.Options{
+				Command:      herdr.CommandName(),
+				ConfigFile:   absoluteOrEmpty(configFile),
+				ScopeFile:    absoluteOrEmpty(scopeFile),
+				SystemPrompt: absoluteOrEmpty(systemPrompt),
+				NoTUI:        noTuiFlag,
+			}
+
 			// Open the session store and resolve the root session,
 			// honoring --continue/--session. A resume
 			// from another directory chdirs to the stored one and
@@ -93,6 +106,19 @@ var (
 			if err != nil {
 				return err
 			}
+			herdrOpts.SessionID = sess.ID()
+			herdrOpts.SessionKnown =
+				(continueFlag || sessionFlag != "") && sessStore != nil
+			herdrOpts.Resumable = sessStore != nil
+			_, configSources, err := config.LoadWithSources(
+				config.LoadOptions{ConfigFile: configFile},
+			)
+			if err != nil {
+				return fmt.Errorf("load config write sources: %w", err)
+			}
+			configWriter := config.NewConfigWriter(
+				config.WriteOptions{ConfigFile: configFile}, configSources,
+			)
 			// Flush session state to the store before the store is
 			// closed. Catches pending metadata mutations that never
 			// triggered a turn. The Close defer is
@@ -202,6 +228,7 @@ var (
 
 			// Build runtime config overrider. The root session was
 			// resolved above (fresh or resumed) in openRootSession.
+			var appBackend *app.InProcess
 			overrider := agent.NewConfigOverrider(
 				&cfg,
 				&provider,
@@ -214,6 +241,85 @@ var (
 					}
 				}),
 				agent.WithMemoryStore(memStore), // propagates auto_capture at runtime
+				agent.WithConfigWriter(func(
+					key string, value []byte, secret bool, file string,
+					force bool,
+				) (string, error) {
+					target, err := config.ResolveWriteTarget(
+						config.WriteOptions{
+							ConfigFile: configFile,
+							File:       file,
+						},
+					)
+					if err != nil {
+						return "", err
+					}
+					return target, configWriter.Set(
+						key, value, secret, file, force,
+					)
+				}),
+				agent.WithConfigPathResolver(func(file string) (string, error) {
+					return config.ResolveWriteTarget(config.WriteOptions{
+						ConfigFile: configFile, File: file,
+					})
+				}),
+				agent.WithConfigWriteCheck(func(
+					key string, value []byte, file string, force bool,
+				) error {
+					return configWriter.ValidateSet(key, value, file, force)
+				}),
+				agent.WithConfigUnsetCheck(func(
+					key, file string, force bool,
+				) error {
+					return configWriter.ValidateUnset(key, file, force)
+				}),
+				agent.WithConfigUnsetter(func(
+					key, file string, force bool,
+				) (bool, string, error) {
+					target, err := config.ResolveWriteTarget(
+						config.WriteOptions{
+							ConfigFile: configFile,
+							File:       file,
+						},
+					)
+					if err != nil {
+						return false, "", err
+					}
+					changed, err := configWriter.Unset(key, file, force)
+					return changed, target, err
+				}),
+				agent.WithConfigMutationObservers(
+					func(m agent.ConfigMutation) error {
+						if auditLogger == nil {
+							return nil
+						}
+						return auditLogger.LogLifecycleSync(
+							audit.LifecycleEvent{
+								Type: "config.updated", SessionID: sess.ID(),
+								Tool:    m.Key,
+								Command: m.OldValue + " -> " + m.ValueRedacted,
+								Status:  m.Status,
+							},
+						)
+					},
+					func(m agent.ConfigMutation) error {
+						if appBackend == nil {
+							return nil
+						}
+						data, err := json.Marshal(struct {
+							Key           string `json:"key"`
+							ValueRedacted string `json:"value_redacted"`
+							Apply         string `json:"apply"`
+							Saved         bool   `json:"saved"`
+							Path          string `json:"path"`
+						}{m.Key, m.ValueRedacted, m.Apply, m.Saved, m.Path})
+						if err != nil {
+							return err
+						}
+						return appBackend.PublishConfigUpdated(sess.ID(), data)
+					},
+				),
+				agent.WithSessionID(sess.ID()),
 				agent.WithSessionMetaUpdater(func() {
 					// Keep the session's persisted metadata in sync
 					// with runtime config changes so Sync on exit
@@ -425,7 +531,7 @@ var (
 			}()
 
 			// Use TUI when terminal and --no-tui not set.
-			appBackend := app.NewBackend(app.Config{
+			appBackend = app.NewBackend(app.Config{
 				Provider:      provider,
 				ProviderRef:   &provider,
 				ProviderName:  cfg.Provider,
@@ -462,6 +568,7 @@ var (
 				approvals,
 				subagentEventChan,
 				appBackend,
+				herdrOpts,
 			)
 		},
 	}
@@ -470,7 +577,7 @@ var (
 // configCmd is the parent for `shmorby config` subcommands.
 var configCmd = &cobra.Command{
 	Use:   "config",
-	Short: "Config management (migrate, validate, show)",
+	Short: "Config management (get, set, unset, path, migrate, validate)",
 }
 
 var (
@@ -480,6 +587,248 @@ var (
 )
 
 func init() {
+	// Config get command.
+	getCmd := &cobra.Command{
+		Use:               "get <path>",
+		Short:             "Print an effective configuration value",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeConfigPath,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			key, ok := config.LookupKey(args[0])
+			if !ok {
+				return fmt.Errorf("unknown config path %q", args[0])
+			}
+			cfg, sources, err := config.LoadWithSources(config.LoadOptions{
+				ConfigFile: configFile,
+			})
+			if err != nil {
+				return err
+			}
+			value, err := config.ConfigValue(cfg, args[0])
+			if err != nil {
+				return err
+			}
+			if key.Secret {
+				if value == "" || value == nil {
+					cmd.Println("<unset>")
+				} else {
+					cmd.Println("<set>")
+				}
+			} else if err := printConfigValue(cmd, value); err != nil {
+				return err
+			}
+			withOrigin, _ := cmd.Flags().GetBool("origin")
+			if withOrigin {
+				origin := "default"
+				for _, source := range sources.Files {
+					if !source.Exists {
+						continue
+					}
+					_, line, found, readErr := config.ReadYAMLPath(
+						source.Raw, args[0],
+					)
+					if readErr != nil {
+						return readErr
+					}
+					if found {
+						origin = fmt.Sprintf("%s:%d", source.Path, line)
+					}
+				}
+				cmd.Printf("supplied by %s\n", origin)
+			}
+			return nil
+		},
+	}
+	getCmd.Flags().Bool(
+		"origin", false, "show the file and line supplying the value",
+	)
+	configCmd.AddCommand(getCmd)
+
+	// Config set command.
+	var configSetFile string
+	var configSetString bool
+	var configSetYAML bool
+	var configSetForce bool
+	setCmd := &cobra.Command{
+		Use:               "set <path> <value>",
+		Short:             "Validate and persist a configuration value",
+		Args:              cobra.ExactArgs(2),
+		ValidArgsFunction: completeConfigPath,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			key, ok := config.LookupKey(args[0])
+			if !ok {
+				return fmt.Errorf("unknown config path %q", args[0])
+			}
+			if configSetYAML && key.Kind != config.KindYAML &&
+				key.Kind != config.KindStringList {
+				return fmt.Errorf("--yaml requires a map, object, or list path")
+			}
+			value, _, err := config.EncodeValue(
+				key, args[1], configSetString,
+			)
+			if err != nil {
+				return err
+			}
+			cfg, sources, err := config.LoadWithSources(config.LoadOptions{
+				ConfigFile: configFile,
+			})
+			if err != nil {
+				return err
+			}
+			candidate, err := config.SetConfigValue(cfg, args[0], value)
+			if err != nil {
+				return fmt.Errorf("set %s: %w", args[0], err)
+			}
+			if err := config.ValidateConfig(candidate); err != nil {
+				return fmt.Errorf("invalid %s: %w", args[0], err)
+			}
+			oldValue, _ := config.ConfigValue(cfg, args[0])
+			newValue, _ := config.ConfigValue(candidate, args[0])
+			auditLogger, err := initAuditLogger(&cfg, tools.NewRegistry())
+			if err != nil {
+				return err
+			}
+			if auditLogger != nil {
+				defer auditLogger.Close()
+			}
+			target, err := config.ResolveWriteTarget(config.WriteOptions{
+				ConfigFile: configFile, File: configSetFile,
+			})
+			if err != nil {
+				return err
+			}
+			writer := config.NewConfigWriter(
+				config.WriteOptions{ConfigFile: configFile}, sources,
+			)
+			if err := writer.Set(args[0], value, key.Secret,
+				configSetFile, configSetForce); err != nil {
+				return err
+			}
+			status := "applied"
+			if key.Restart {
+				status = "deferred"
+			}
+			if err := logConfigMutation(auditLogger, key, args[0],
+				oldValue, newValue, status); err != nil {
+				return fmt.Errorf("config saved but audit failed: %w", err)
+			}
+			cmd.Printf("%s saved to %s\n", args[0], target)
+			return nil
+		},
+	}
+	setCmd.Flags().StringVar(&configSetFile, "file", "",
+		"write to this config file instead of the selected target")
+	setCmd.Flags().BoolVar(&configSetString, "string", false,
+		"force the value to be a literal string")
+	setCmd.Flags().BoolVar(&configSetYAML, "yaml", false,
+		"accept an inline YAML value")
+	setCmd.Flags().BoolVar(&configSetForce, "force", false,
+		"overwrite a config value changed on disk")
+	configCmd.AddCommand(setCmd)
+
+	// Config unset command.
+	var configUnsetFile string
+	var configUnsetForce bool
+	unsetCmd := &cobra.Command{
+		Use:               "unset <path>",
+		Short:             "Remove a configuration value from its source file",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeConfigPath,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			key, ok := config.LookupKey(args[0])
+			if !ok {
+				return fmt.Errorf("unknown config path %q", args[0])
+			}
+			cfg, sources, err := config.LoadWithSources(config.LoadOptions{
+				ConfigFile: configFile,
+			})
+			if err != nil {
+				return err
+			}
+			defaultValue, hasDefault, err := config.DefaultValue(args[0])
+			if err != nil {
+				return err
+			}
+			var candidate config.Config
+			if hasDefault {
+				candidate, err = config.SetConfigValue(
+					cfg, args[0], defaultValue,
+				)
+			} else {
+				candidate, err = config.UnsetConfigValue(cfg, args[0])
+			}
+			if err != nil {
+				return err
+			}
+			if err := config.ValidateConfig(candidate); err != nil {
+				return fmt.Errorf("invalid config after unset: %w", err)
+			}
+			oldValue, _ := config.ConfigValue(cfg, args[0])
+			auditLogger, err := initAuditLogger(&cfg, tools.NewRegistry())
+			if err != nil {
+				return err
+			}
+			if auditLogger != nil {
+				defer auditLogger.Close()
+			}
+			target, err := config.ResolveWriteTarget(config.WriteOptions{
+				ConfigFile: configFile, File: configUnsetFile,
+			})
+			if err != nil {
+				return err
+			}
+			writer := config.NewConfigWriter(
+				config.WriteOptions{ConfigFile: configFile}, sources,
+			)
+			changed, err := writer.Unset(
+				args[0], configUnsetFile, configUnsetForce,
+			)
+			if err != nil {
+				return err
+			}
+			if !changed {
+				cmd.Printf("%s was not set in %s\n", args[0], target)
+				return nil
+			}
+			status := "applied"
+			if key.Restart {
+				status = "deferred"
+			}
+			if err := logConfigMutation(auditLogger, key, args[0],
+				oldValue, "<unset>", status); err != nil {
+				return fmt.Errorf("config removed but audit failed: %w", err)
+			}
+			cmd.Printf("%s removed from %s\n", args[0], target)
+			return nil
+		},
+	}
+	unsetCmd.Flags().StringVar(&configUnsetFile, "file", "",
+		"write to this config file instead of the selected target")
+	unsetCmd.Flags().BoolVar(&configUnsetForce, "force", false,
+		"overwrite a config value changed on disk")
+	configCmd.AddCommand(unsetCmd)
+
+	// Config path command.
+	var configPathFile string
+	pathCmd := &cobra.Command{
+		Use:   "path",
+		Short: "Print the selected config write target",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			path, err := config.ResolveWriteTarget(config.WriteOptions{
+				ConfigFile: configFile, File: configPathFile,
+			})
+			if err != nil {
+				return err
+			}
+			cmd.Println(path)
+			return nil
+		},
+	}
+	pathCmd.Flags().StringVar(&configPathFile, "file", "",
+		"show this config file instead of the selected target")
+	configCmd.AddCommand(pathCmd)
+
 	// ── config migrate ──────────────────────────────────────
 	migrateCmd := &cobra.Command{
 		Use:   "migrate",
@@ -556,6 +905,49 @@ tmp+rename.`,
 	rootCmd.AddCommand(configCmd)
 }
 
+func completeConfigPath(
+	cmd *cobra.Command, args []string, toComplete string,
+) ([]string, cobra.ShellCompDirective) {
+	if len(args) > 0 {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	var matches []string
+	for _, key := range config.Registry() {
+		if key.Secret || !strings.HasPrefix(key.Path, toComplete) {
+			continue
+		}
+		matches = append(matches, key.Path)
+	}
+	return matches, cobra.ShellCompDirectiveNoFileComp
+}
+
+func logConfigMutation(logger *audit.Logger, key config.Key, path string,
+	oldValue, newValue any, status string,
+) error {
+	if logger == nil {
+		return nil
+	}
+	return logger.LogLifecycleSync(audit.LifecycleEvent{
+		Type: "config.updated", Tool: path,
+		Command: agent.ConfigAuditValue(key, oldValue) + " -> " +
+			agent.ConfigAuditValue(key, newValue),
+		Status: status,
+	})
+}
+
+func printConfigValue(cmd *cobra.Command, value any) error {
+	if text, ok := value.(string); ok {
+		cmd.Println(text)
+		return nil
+	}
+	data, err := yaml.Marshal(value)
+	if err != nil {
+		return fmt.Errorf("format config value: %w", err)
+	}
+	cmd.Print(string(data))
+	return nil
+}
+
 // Registers CLI flags.
 func init() {
 	rootCmd.SetHelpFunc(func(cmd *cobra.Command, args []string) {
@@ -564,6 +956,9 @@ func init() {
 Shmorby is an AI sysadmin agent that operates infrastructure via shell,
 SSH, sudo, and AWS CLI commands. Use it for deployment, configuration,
 monitoring, and diagnostics tasks.
+
+Sudo authentication is configured by tools.sudo.auth
+(passwordless|prompt|file|askpass; default passwordless).
 
 Usage:
   shmorby [flags]
@@ -584,6 +979,10 @@ Flags:
   --version               Print version and exit
 
 Subcommands:
+  config get <path>       Print an effective config value
+  config set <path> <val> Validate and persist a config value
+  config unset <path>     Remove a config override
+  config path             Print the selected config file
   config migrate          Merge missing config fields from defaults
   config show             Print default config as YAML
   config validate         Validate a config file
@@ -650,7 +1049,7 @@ Quick start:
 		&providerFlag, "provider", "", "ollama|openrouter|opencode_zen|openai")
 	rootCmd.Flags().StringVar(
 		&modelFlag, "model", "", "LLM model id")
-	rootCmd.Flags().StringVar(
+	rootCmd.PersistentFlags().StringVar(
 		&configFile, "config", "", "config yaml path")
 	rootCmd.Flags().StringVar(
 		&agentFlag, "agent", "", "operate|diagnose|chat|code")
@@ -668,6 +1067,20 @@ Quick start:
 	rootCmd.Flags().StringVarP(
 		&sessionFlag, "session", "s", "",
 		"resume a specific session by id")
+}
+
+// Returns an absolute path, or empty when no safe path is available.
+func absoluteOrEmpty(path string) string {
+	if path == "" {
+		return ""
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		slog.Debug("Herdr resume path omitted", "path", path, "err", err)
+		return ""
+	}
+
+	return absolute
 }
 
 // Runs the root command.

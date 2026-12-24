@@ -639,6 +639,7 @@ func TestOpencodeZenChat_GoPrefixRoutesToGoEndpoint(t *testing.T) {
 	defer srv.Close()
 
 	p := newOpencodeZenProvider(srv.URL, "zen-key", "", config.Config{})
+	p.SetSessionID("sess-go")
 
 	_, err := p.Chat(context.Background(), ChatRequest{
 		Model: "opencode-go/deepseek-v4-flash",

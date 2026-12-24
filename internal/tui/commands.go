@@ -2,9 +2,13 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
+
+	"shmorby/internal/llm"
 )
 
 // Handles /memory slash command and its subcommands in the TUI model.
@@ -434,10 +438,25 @@ func (m *Model) contextStatsCmd() {
 	m.syncViewport()
 }
 
-// contextModelCmd shows the current model's detected context window.
+// Displays the active model's context window and tool capabilities.
 func (m *Model) contextModelCmd() {
-	cw := m.modelInfo.ContextWindow
 	cwSource := "provider API"
+	if m.provider != nil {
+		ctx, cancel := context.WithTimeout(
+			context.Background(), 5*time.Second,
+		)
+		info, err := m.provider.ModelInfo(ctx, m.model)
+		cancel()
+		if errors.Is(err, llm.ErrModelInfoFallback) {
+			cwSource = "fallback"
+		}
+		if err == nil || errors.Is(err, llm.ErrModelInfoFallback) ||
+			info.ToolCalling != "" {
+			m.modelInfo = info
+		}
+	}
+
+	cw := m.modelInfo.ContextWindow
 	if cw == 0 {
 		if m.compressor != nil {
 			cw = m.compressor.Config().FallbackContextWindow
@@ -460,6 +479,11 @@ func (m *Model) contextModelCmd() {
 	b.WriteString(fmt.Sprintf("  Context window: %s (source: %s)\n", formatTokens(cw), cwSource))
 	b.WriteString(fmt.Sprintf("  Max output: %s\n", formatTokens(m.modelInfo.MaxOutputTokens)))
 	b.WriteString(fmt.Sprintf("  Supports tools: %s\n", toolSupport))
+	if m.modelInfo.ToolCalling != "" {
+		b.WriteString(fmt.Sprintf(
+			"  Tool calling: %s\n", m.modelInfo.ToolCalling,
+		))
+	}
 	b.WriteString(fmt.Sprintf("  Tokenizer: %s\n", tokenizerInfo))
 
 	m.output = append(m.output, outputEntry{

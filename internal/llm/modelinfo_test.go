@@ -589,13 +589,10 @@ func (f *failingFetcher) fetchModelInfo(
 	return ModelInfo{}, fmt.Errorf("api down")
 }
 
-// --- Zen GPT-5.x context window consistency ---
+// --- Zen GPT-5.x context-window fallback ---
 
-// Checks Zen registry GPT-5.x context windows match the OpenAI
-// registry (openai.go). Both must be kept in sync.
-func TestZenModelContextWindows_GPT5Consistency(t *testing.T) {
-	// Spot-check that Zen and OpenAI registries agree on key
-	// GPT-5.x models. Full sync is enforced by code comments.
+// Checks Zen resolves shared GPT-5.x models through the OpenAI table.
+func TestZenModelContextWindows_GPT5Fallback(t *testing.T) {
 	cases := []struct {
 		model string
 		want  int
@@ -613,10 +610,12 @@ func TestZenModelContextWindows_GPT5Consistency(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.model, func(t *testing.T) {
-			zenCW, ok := zenModelContextWindows[tc.model]
+			zenCW, ok := matchModelContextWindow(
+				opencodeZenPlatform.name, tc.model,
+			)
 			if !ok {
 				t.Fatalf(
-					"model %q not in zenModelContextWindows",
+					"model %q not resolved for Zen",
 					tc.model,
 				)
 			}
@@ -626,21 +625,17 @@ func TestZenModelContextWindows_GPT5Consistency(t *testing.T) {
 					tc.model, tc.want, zenCW,
 				)
 			}
-
-			openaiCW, ok := openAIModelContextWindows[tc.model]
-			if !ok {
-				t.Fatalf(
-					"model %q not in openAIModelContextWindows",
-					tc.model,
-				)
-			}
-			if openaiCW != zenCW {
-				t.Errorf(
-					"drift for %q: want %d, got %d",
-					tc.model, zenCW, openaiCW,
-				)
-			}
 		})
+	}
+}
+
+// Checks Zen does not apply OpenAI prefix matching to shared IDs.
+func TestZenModelContextWindows_OpenAIFallbackExact(t *testing.T) {
+	if cw, ok := matchModelContextWindow(
+		opencodeZenPlatform.name, "gpt-5-nano-fast",
+	); ok {
+
+		t.Errorf("want unknown context window, got %d", cw)
 	}
 }
 

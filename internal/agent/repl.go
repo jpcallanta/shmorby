@@ -26,7 +26,7 @@ import (
 	"shmorby/internal/session"
 	"shmorby/internal/tools"
 	"shmorby/internal/tui/history"
-	"shmorby/internal/xuuid"
+	"shmorby/internal/util"
 )
 
 // Holds scope metadata for the /scope command.
@@ -38,31 +38,35 @@ type ScopeInfo struct {
 
 // Holds state for the interactive chat loop.
 type REPL struct {
-	Backend      backend.Backend
-	Provider     llm.Provider
-	Session      *session.Session
-	Mode         string
-	Scope        string
-	Model        string
-	Override     string
-	In           io.Reader
-	Out          io.Writer
-	Registry     *tools.Registry
-	MaxToolIter  int
-	ShellEnabled bool
-	ScopeInfo    ScopeInfo
-	Store        memory.Store
-	Retriever    *memory.Retriever
-	Compressor   *ctxcomp.Compressor
-	ModelInfo    llm.ModelInfo
-	ToolPermFunc ToolPermissionFunc
-	Approvals    *approval.Service
-	ToolRules    map[string]*tools.RuleSet
-	inputMu      sync.Mutex
-	pendingInput []byte
-	history      *history.History
-	oldState     *term.State
-	inRaw        bool
+	Backend          backend.Backend
+	Provider         llm.Provider
+	Session          *session.Session
+	Mode             string
+	Scope            string
+	Model            string
+	Override         string
+	In               io.Reader
+	Out              io.Writer
+	Registry         *tools.Registry
+	MaxToolIter      int
+	ShellEnabled     bool
+	ScopeInfo        ScopeInfo
+	Store            memory.Store
+	Retriever        *memory.Retriever
+	Compressor       *ctxcomp.Compressor
+	ModelInfo        llm.ModelInfo
+	ToolPermFunc     ToolPermissionFunc
+	Approvals        *approval.Service
+	ToolRules        map[string]*tools.RuleSet
+	inputMu          sync.Mutex
+	pendingInput     []byte
+	discardInputLine bool
+	secretReqOnce    sync.Once
+	secretReqChan    chan replSecretRequest
+	history          *history.History
+	oldState         *term.State
+	inRaw            bool
+	stdinTTY         bool
 
 	// Suspension state for SIGTSTP/SIGCONT handling.
 	// Track whether we were suspended so readLine can
@@ -73,6 +77,9 @@ type REPL struct {
 
 	// Streaming support for non-TUI mode.
 	streamEnabled       bool
+	spinnerMu           sync.Mutex
+	spinnerPaused       bool
+	spinnerToolPending  bool
 	thinkingDone        chan struct{}
 	thinkingSpinnerDone chan struct{}
 	toolDone            chan struct{}
@@ -104,13 +111,15 @@ type REPL struct {
 func (r *REPL) Run(ctx context.Context) error {
 	r.streamEnabled = !r.NoTUI && stdoutIsTerminal.Load()
 
-	fmt.Fprint(r.Out, Prompt())
+	r.showPrompt()
 	r.history = history.New(1000)
 
-	// Only enter raw mode for the interactive TUI-like REPL.
-	if !r.NoTUI {
-		fi, err := os.Stdin.Stat()
-		if err == nil && fi.Mode()&os.ModeCharDevice != 0 {
+	// Detect a terminal even when --no-tui keeps canonical mode.
+	if fi, err := os.Stdin.Stat(); err == nil &&
+		fi.Mode()&os.ModeCharDevice != 0 {
+		r.stdinTTY = true
+		// Only enter raw mode for the interactive TUI-like REPL.
+		if !r.NoTUI {
 			oldState, termErr := term.MakeRaw(int(os.Stdin.Fd()))
 			if termErr == nil {
 				r.oldState = oldState
@@ -168,7 +177,7 @@ func (r *REPL) Run(ctx context.Context) error {
 		line = strings.TrimSpace(line)
 
 		if line == "" {
-			fmt.Fprint(r.Out, Prompt())
+			r.showPrompt()
 			continue
 		}
 
@@ -177,11 +186,11 @@ func (r *REPL) Run(ctx context.Context) error {
 			return nil
 		} else if err != nil {
 			fmt.Fprintf(r.Out, "Error: %v\n", err)
-			fmt.Fprint(r.Out, Prompt())
+			r.showPrompt()
 
 			continue
 		} else if cmd {
-			fmt.Fprint(r.Out, Prompt())
+			r.showPrompt()
 
 			continue
 		}
@@ -189,7 +198,7 @@ func (r *REPL) Run(ctx context.Context) error {
 		// Normal chat turn.
 		var reply string
 		turnCtx := ctx
-		if id, idErr := xuuid.New(); idErr == nil {
+		if id, idErr := util.NewUUID(); idErr == nil {
 			turnCtx = WithInputID(ctx, id)
 		} else {
 			slog.Warn("generate input id failed", "err", idErr)
@@ -204,7 +213,7 @@ func (r *REPL) Run(ctx context.Context) error {
 
 		if err != nil {
 			fmt.Fprintf(r.Out, "Error: %v\n", err)
-			fmt.Fprint(r.Out, Prompt())
+			r.showPrompt()
 
 			continue
 		}
@@ -224,29 +233,14 @@ func (r *REPL) Run(ctx context.Context) error {
 			}
 		}
 
-		fmt.Fprint(r.Out, Prompt())
+		r.showPrompt()
 	}
 }
 
 // killSpinners stops all running spinner goroutines and waits for them
 // to drain so no ANSI sequences are written after terminal restore.
 func (r *REPL) killSpinners() {
-	if r.thinkingDone != nil {
-		close(r.thinkingDone)
-		r.thinkingDone = nil
-	}
-	if r.thinkingSpinnerDone != nil {
-		<-r.thinkingSpinnerDone
-		r.thinkingSpinnerDone = nil
-	}
-	if r.toolDone != nil {
-		close(r.toolDone)
-		r.toolDone = nil
-	}
-	if r.toolSpinnerDone != nil {
-		<-r.toolSpinnerDone
-		r.toolSpinnerDone = nil
-	}
+	r.stopSpinners()
 	if r.streamEnabled {
 		fmt.Fprint(r.Out, ClearLine())
 	}
@@ -425,56 +419,15 @@ func (r *REPL) runStreamTurn(
 	var err error
 
 	// Start thinking spinner.
-	r.thinkingDone = make(chan struct{})
-	r.thinkingSpinnerDone = make(chan struct{})
-	td := r.thinkingDone
-	tsd := r.thinkingSpinnerDone
-	go func(done chan struct{}, sd chan struct{}) {
-		defer close(sd)
-		ticker := time.NewTicker(100 * time.Millisecond)
-		start := time.Now()
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				fmt.Fprint(r.Out, ThinkingLine(time.Since(start)))
-			case <-done:
-				fmt.Fprint(r.Out, ClearLine())
-				return
-			}
-		}
-	}(td, tsd)
+	r.startThinkingSpinner()
 
 	onEvent := func(ev AgentEvent) {
 		switch ev.Type {
 		case "tool-start":
-			if r.thinkingDone != nil {
-				close(r.thinkingDone)
-				r.thinkingDone = nil
-			}
+			r.stopThinkingSpinner()
 			fmt.Fprintln(r.Out)
 			fmt.Fprintln(r.Out, ToolStart(ev.Name, ev.Info))
-
-			// Start tool spinner.
-			r.toolDone = make(chan struct{})
-			r.toolSpinnerDone = make(chan struct{})
-			td := r.toolDone
-			tsd := r.toolSpinnerDone
-			go func(done chan struct{}, sd chan struct{}) {
-				defer close(sd)
-				ticker := time.NewTicker(100 * time.Millisecond)
-				start := time.Now()
-				defer ticker.Stop()
-				for {
-					select {
-					case <-ticker.C:
-						fmt.Fprint(r.Out, RunningLine(time.Since(start)))
-					case <-done:
-						fmt.Fprint(r.Out, ClearLine())
-						return
-					}
-				}
-			}(td, tsd)
+			r.startToolSpinner()
 
 		case "tool-status":
 			// Inference-generated description arrived; no-op for
@@ -482,41 +435,20 @@ func (r *REPL) runStreamTurn(
 			// with arbitrary text. Logged for future use.
 
 		case "tool-end":
-			if r.toolDone != nil {
-				close(r.toolDone)
-				r.toolDone = nil
-			}
+			r.stopToolSpinner()
 			fmt.Fprintln(r.Out, ToolEnd(ev.Name, ev.Info, ev.Output))
 			fmt.Fprintln(r.Out)
 		}
 	}
 
 	onDelta := func(delta string) {
-		if r.thinkingDone != nil {
-			close(r.thinkingDone)
-			r.thinkingDone = nil
-		}
+		r.stopThinkingSpinner()
 		fmt.Fprint(r.Out, delta)
 	}
 	reply, err = r.runBackendTurn(ctx, line, onEvent, onDelta)
 
 	// Ensure spinners are killed and drained.
-	if r.thinkingDone != nil {
-		close(r.thinkingDone)
-		r.thinkingDone = nil
-	}
-	if r.thinkingSpinnerDone != nil {
-		<-r.thinkingSpinnerDone
-		r.thinkingSpinnerDone = nil
-	}
-	if r.toolDone != nil {
-		close(r.toolDone)
-		r.toolDone = nil
-	}
-	if r.toolSpinnerDone != nil {
-		<-r.toolSpinnerDone
-		r.toolSpinnerDone = nil
-	}
+	r.stopSpinners()
 
 	return reply, err
 }
@@ -528,6 +460,12 @@ const maxLineBytes = 1 << 20
 // maxListedModels caps how many models bare /model prints; longer
 // catalogs end with an explicit "… and N more" line.
 const maxListedModels = 50
+
+// Prepares input state and renders the next REPL prompt.
+func (r *REPL) showPrompt() {
+	r.prepareInputPrompt()
+	fmt.Fprint(r.Out, Prompt())
+}
 
 // readLine reads one line of input, preserving raw-mode editing.
 func (r *REPL) readLine() (string, error) {
@@ -899,31 +837,116 @@ func (r *REPL) handleCommand(
 	case "/log":
 		return r.handleLogCommand(parts)
 
-	case "/set":
-		if len(parts) < 3 {
-			fmt.Fprint(r.Out, "usage: /set <param> <value>\n")
-			fmt.Fprint(r.Out,
-				"Try /help for list of overrideable params.\n",
-			)
-
+	case "/config":
+		if len(parts) > 1 &&
+			(parts[1] != "path" || len(parts) > 4) {
+			fmt.Fprintln(r.Out, "usage: /config path [--file <path>]")
 			return true, false, nil
 		}
-		param := parts[1]
-		value := strings.Join(parts[2:], " ")
+		file := ""
+		optionStart := 1
+		if len(parts) > 1 {
+			optionStart = 2
+		}
+		if len(parts) > optionStart {
+			if len(parts) != optionStart+2 ||
+				parts[optionStart] != "--file" {
+				return true, false, fmt.Errorf("invalid /config path options")
+			}
+			file = parts[optionStart+1]
+		}
 		if r.ConfigOverrider == nil {
-			fmt.Fprintln(r.Out,
-				"Config override not available.",
-			)
-
+			fmt.Fprintln(r.Out, "Config override not available.")
 			return true, false, nil
 		}
-		msg, err := r.ConfigOverrider.Set(param, value)
+		path, err := r.ConfigOverrider.ConfigPath(file)
+		if err != nil {
+			return true, false, err
+		}
+		fmt.Fprintln(r.Out, path)
+		return true, false, nil
+
+	case "/unset":
+		options := SetOptions{}
+		arg := 1
+		for arg < len(parts) && strings.HasPrefix(parts[arg], "--") {
+			switch parts[arg] {
+			case "--session":
+				options.SessionOnly = true
+			case "--force":
+				options.Force = true
+			case "--file":
+				arg++
+				if arg >= len(parts) {
+					return true, false, fmt.Errorf("/unset --file requires a path")
+				}
+				options.File = parts[arg]
+			default:
+				return true, false, fmt.Errorf("unknown /unset option %q", parts[arg])
+			}
+			arg++
+		}
+		if len(parts)-arg != 1 {
+			fmt.Fprintln(r.Out, "usage: /unset [options] <path>")
+			return true, false, nil
+		}
+		if r.ConfigOverrider == nil {
+			fmt.Fprintln(r.Out, "Config override not available.")
+			return true, false, nil
+		}
+		msg, err := r.ConfigOverrider.UnsetWithOptions(parts[arg], options)
+		if err != nil {
+			fmt.Fprintf(r.Out, "error: %v\n", err)
+		} else {
+			fmt.Fprintln(r.Out, msg)
+		}
+		return true, false, nil
+
+	case "/set":
+		options := SetOptions{}
+		arg := 1
+		for arg < len(parts) && strings.HasPrefix(parts[arg], "--") {
+			switch parts[arg] {
+			case "--session":
+				options.SessionOnly = true
+			case "--save":
+				options.SaveSecret = true
+			case "--yaml":
+				options.YAML = true
+			case "--string":
+				options.String = true
+			case "--force":
+				options.Force = true
+			case "--file":
+				arg++
+				if arg >= len(parts) {
+					return true, false, fmt.Errorf("/set --file requires a path")
+				}
+				options.File = parts[arg]
+			default:
+				return true, false, fmt.Errorf("unknown /set option %q", parts[arg])
+			}
+			arg++
+		}
+		if len(parts)-arg < 2 {
+			fmt.Fprint(r.Out, "usage: /set [options] <path> <value>\n")
+			fmt.Fprint(r.Out,
+				"Try /help for the list of configuration parameters.\n",
+			)
+			return true, false, nil
+		}
+		param := parts[arg]
+		value := strings.Join(parts[arg+1:], " ")
+		if r.ConfigOverrider == nil {
+			fmt.Fprintln(r.Out, "Config override not available.")
+			return true, false, nil
+		}
+		msg, err := r.ConfigOverrider.SetWithOptions(param, value, options)
 		if err != nil {
 			fmt.Fprintf(r.Out, "error: %v\n", err)
 		} else {
 			fmt.Fprintf(r.Out, "%s\n", msg)
 		}
-
 		return true, false, nil
 
 	default:
@@ -1169,7 +1192,9 @@ AGENT MODES
 SLASH COMMANDS
   /help              Show this help
   /cancel <id>       Cancel a running execution
-  /set <param> <value>  Override a config parameter (runtime only)
+  /set [options] <path> <value>  Set and persist config
+  /unset [options] <path>       Remove a config override
+  /config path                  Show the config write target
   /quit              Exit shmorby
   /reset             Clear conversation history
   /model <name>      Switch LLM model
@@ -1193,6 +1218,9 @@ SLASH COMMANDS
 				key += strings.Repeat(" ", 30-len(key))
 			}
 			opt := p.ValidOptions
+			if p.RequiresRestart {
+				opt += " (restart to apply)"
+			}
 			b.WriteString(fmt.Sprintf("  %s %s - %s\n", key, p.CurrentValue, opt))
 		}
 	}
@@ -1216,6 +1244,7 @@ PERMISSIONS
   shell              ` + r.cfgPermLevel("shell") + `
   ssh                ` + r.cfgPermLevel("ssh") + `
   sudo               ` + r.cfgPermLevel("sudo") + ` (default disabled)
+  sudo auth          tools.sudo.auth (default passwordless)
   aws                ` + r.cfgPermLevel("aws") + ` (default disabled)
 
 Current mode: ` + r.Mode + `
@@ -1241,18 +1270,9 @@ func (r *REPL) cfgPermLevel(tool string) string {
 func (r *REPL) toolPermissionFunc(
 	request ToolPermissionRequest,
 ) ToolPermissionResponse {
-	// Suspend thinking spinner while prompting.
-	if r.thinkingDone != nil {
-		close(r.thinkingDone)
-		r.thinkingDone = nil
-		<-r.thinkingSpinnerDone
-	}
-	// Suspend tool-running spinner while prompting.
-	if r.toolDone != nil {
-		close(r.toolDone)
-		r.toolDone = nil
-		<-r.toolSpinnerDone
-	}
+	// Suspend spinners while prompting.
+	r.suspendSpinners()
+	defer r.resumeSpinners()
 
 	readCtx := request.Context
 	if readCtx == nil {
@@ -1312,38 +1332,66 @@ func (r *REPL) readInputByte(ctx context.Context) (byte, error) {
 	r.inputMu.Lock()
 	defer r.inputMu.Unlock()
 
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-	}
-	if len(r.pendingInput) > 0 {
-		c := r.pendingInput[0]
-		r.pendingInput = r.pendingInput[1:]
-
-		return c, nil
-	}
-
 	source := r.In
 	if r.inRaw || source == nil {
 		source = os.Stdin
 	}
-	var buf [1]byte
+
 	for {
-		n, err := source.Read(buf[:])
-		if n > 0 {
-			if ctx != nil && ctx.Err() != nil {
-				r.pendingInput = append([]byte{buf[0]}, r.pendingInput...)
-
-				return 0, ctx.Err()
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return 0, err
 			}
+		}
 
-			return buf[0], nil
+		var c byte
+		if len(r.pendingInput) > 0 {
+			c = r.pendingInput[0]
+			r.pendingInput = r.pendingInput[1:]
+		} else {
+			var err error
+			c, err = readInputSource(ctx, source)
+			if err != nil {
+				return 0, err
+			}
 		}
-		if err != nil {
-			return 0, err
+
+		if ctx != nil && ctx.Err() != nil {
+			r.pendingInput = append([]byte{c}, r.pendingInput...)
+
+			return 0, ctx.Err()
 		}
+
+		return c, nil
 	}
+}
+
+// Discards buffered input from a canceled secret before a new prompt.
+func (r *REPL) prepareInputPrompt() {
+	r.inputMu.Lock()
+	defer r.inputMu.Unlock()
+
+	if !r.discardInputLine {
+		return
+	}
+
+	r.pendingInput = nil
+	source := r.In
+	if r.inRaw || source == nil {
+		source = os.Stdin
+	}
+	if file, ok := source.(*os.File); ok {
+		discardBufferedInput(file)
+	}
+
+	r.discardInputLine = false
+}
+
+// Marks buffered input from a canceled credential read for discard.
+func (r *REPL) discardSecretLine() {
+	r.inputMu.Lock()
+	r.discardInputLine = true
+	r.inputMu.Unlock()
 }
 
 // Reads one y/n/a response without consuming input after cancellation.
@@ -1354,6 +1402,7 @@ func (r *REPL) readPermission(
 	if ctx != nil && ctx.Err() != nil {
 		return approval.DecisionReject
 	}
+	r.prepareInputPrompt()
 	fmt.Fprintf(r.Out, "\nPermission requested: %s\n", request.Tool)
 	fmt.Fprintf(r.Out, "  command: %s\n", request.Command)
 	if request.Reason != "" {

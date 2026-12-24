@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"shmorby/internal/config"
-	"shmorby/internal/fileread"
+	"shmorby/internal/util"
 	"shmorby/internal/xdg"
 )
 
@@ -36,7 +36,7 @@ type LoadResult struct {
 func Load(cfg config.Config, flags Flags) (LoadResult, error) {
 	// 1: --scope-file flag takes highest precedence.
 	if flags.ScopeFile != "" {
-		content, err := fileread.ReadFileLimited(flags.ScopeFile, 0)
+		content, err := util.ReadFileLimited(flags.ScopeFile, 0)
 		if err != nil {
 			return LoadResult{}, fmt.Errorf(
 				"load --scope-file: %w",
@@ -44,7 +44,9 @@ func Load(cfg config.Config, flags Flags) (LoadResult, error) {
 			)
 		}
 
-		merged, resolved, err := mergeInstructions(string(content), cfg.Scope.Instructions)
+		merged, resolved, err := mergeInstructions(
+			string(content), cfg.Scope.Instructions,
+		)
 		if err != nil {
 			return LoadResult{}, fmt.Errorf("merge --scope-file instructions: %w", err)
 		}
@@ -60,9 +62,13 @@ func Load(cfg config.Config, flags Flags) (LoadResult, error) {
 	// 2: Walk cwd → parents for SCOPE.md.
 	scopeContent, found, primaryPath := findScopeFile()
 	if found {
-		merged, resolved, err := mergeInstructions(scopeContent, cfg.Scope.Instructions)
+		merged, resolved, err := mergeInstructions(
+			scopeContent, cfg.Scope.Instructions,
+		)
 		if err != nil {
-			return LoadResult{}, fmt.Errorf("merge walked SCOPE.md instructions: %w", err)
+			return LoadResult{}, fmt.Errorf(
+				"merge walked SCOPE.md instructions: %w", err,
+			)
 		}
 
 		return LoadResult{
@@ -76,7 +82,9 @@ func Load(cfg config.Config, flags Flags) (LoadResult, error) {
 	// 3: ~/.config/shmorby/SCOPE.md if exists.
 	scopeContent, found, primaryPath = findUserScopeFile()
 	if found {
-		merged, resolved, err := mergeInstructions(scopeContent, cfg.Scope.Instructions)
+		merged, resolved, err := mergeInstructions(
+			scopeContent, cfg.Scope.Instructions,
+		)
 		if err != nil {
 			return LoadResult{}, fmt.Errorf("merge user SCOPE.md instructions: %w", err)
 		}
@@ -107,7 +115,9 @@ func Load(cfg config.Config, flags Flags) (LoadResult, error) {
 // Paths are literal; glob is optional stretch.
 // Missing instruction files are silently skipped (optional stretch).
 // Oversized files are logged at WARN level and skipped.
-func mergeInstructions(primary string, paths []string) (string, []string, error) {
+func mergeInstructions(
+	primary string, paths []string,
+) (string, []string, error) {
 	var merged strings.Builder
 	merged.WriteString(primary)
 
@@ -119,7 +129,7 @@ func mergeInstructions(primary string, paths []string) (string, []string, error)
 			continue
 		}
 		// Use size-limited read to prevent OOM from oversized files.
-		content, err := fileread.ReadFileLimited(path, 0)
+		content, err := util.ReadFileLimited(path, 0)
 		if err != nil {
 			if os.IsNotExist(err) {
 				// Skip missing instruction files (optional stretch).
@@ -151,7 +161,7 @@ func findScopeFile() (string, bool, string) {
 	for dir := wd; dir != root; dir = filepath.Dir(dir) {
 		path := filepath.Join(dir, "SCOPE.md")
 		// Use size-limited read to prevent OOM from oversized files.
-		content, err := fileread.ReadFileLimited(path, 0)
+		content, err := util.ReadFileLimited(path, 0)
 		if err == nil {
 			return string(content), true, path
 		}
@@ -169,7 +179,7 @@ func findScopeFile() (string, bool, string) {
 
 	// Check root directory.
 	path := filepath.Join(root, "SCOPE.md")
-	content, err := fileread.ReadFileLimited(path, 0)
+	content, err := util.ReadFileLimited(path, 0)
 	if err == nil {
 		return string(content), true, path
 	}
@@ -186,7 +196,7 @@ func findScopeFile() (string, bool, string) {
 func findUserScopeFile() (string, bool, string) {
 	path := filepath.Join(xdg.UserConfigDir(), "SCOPE.md")
 	// Use size-limited read to prevent OOM from oversized files.
-	content, err := fileread.ReadFileLimited(path, 0)
+	content, err := util.ReadFileLimited(path, 0)
 	if err == nil {
 		return string(content), true, path
 	}

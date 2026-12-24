@@ -1,7 +1,6 @@
 package llm
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -9,13 +8,12 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
 	"shmorby/internal/redact"
 )
 
-// OpenAI-compatible request/response types shared by OpenRouter and
-// OpencodeZen providers.
+// OpenAI-compatible request/response types shared by the chat
+// completions and Responses transports.
 
 // IsReasoningModel reports whether the model uses the reasoning API
 // (o-series, gpt-5.x). Reasoning models require max_completion_tokens
@@ -35,7 +33,7 @@ func IsReasoningModel(model string) bool {
 	// of string) so "gpt-5.4-mini" matches but "gpt-5.4xyz" does not.
 	prefixes := []string{
 		"o1", "o3", "o4-mini",
-		"gpt-5",
+		"gpt-5", "gpt-6",
 	}
 	for _, p := range prefixes {
 		if model == p {
@@ -105,11 +103,12 @@ type openaiFunctionCall struct {
 }
 
 type openaiRequest struct {
-	Model         string          `json:"model"`
-	Messages      []openaiMessage `json:"messages"`
-	Tools         []openaiTool    `json:"tools,omitempty"`
-	Stream        bool            `json:"stream,omitempty"`
-	StreamOptions *streamOptions  `json:"stream_options,omitempty"`
+	Model           string          `json:"model"`
+	Messages        []openaiMessage `json:"messages"`
+	Tools           []openaiTool    `json:"tools,omitempty"`
+	Stream          bool            `json:"stream,omitempty"`
+	StreamOptions   *streamOptions  `json:"stream_options,omitempty"`
+	ReasoningEffort string          `json:"reasoning_effort,omitempty"`
 	// MaxTokens is deprecated — use MaxCompletionTokens for
 	// reasoning models (o-series, gpt-5.x). Kept for legacy
 	// non-reasoning models only.
@@ -139,95 +138,6 @@ type openaiResponse struct {
 	ID      string         `json:"id"`
 	Choices []openaiChoice `json:"choices"`
 	Usage   *openaiUsage   `json:"usage,omitempty"`
-}
-
-// Sends an OpenAI-compatible chat request with retry on 5xx.
-//
-// The baseURL must NOT include /v1 — it is appended internally.
-// Optional extraHeaders are applied after standard headers, allowing
-// providers to inject custom headers (e.g. X-Opencode-Session).
-func doOpenAIRequest(
-	ctx context.Context,
-	client *http.Client,
-	baseURL string,
-	apiKey string,
-	providerName string,
-	body openaiRequest,
-	extraHeaders ...http.Header,
-) (openaiResponse, error) {
-	var lastErr error
-
-	for attempt := 0; attempt < 2; attempt++ {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return openaiResponse{}, ctx.Err()
-			case <-time.After(500 * time.Millisecond):
-			}
-		}
-
-		var buf bytes.Buffer
-		if err := json.NewEncoder(&buf).Encode(body); err != nil {
-			return openaiResponse{}, fmt.Errorf("encode request: %w", err)
-		}
-
-		req, err := http.NewRequestWithContext(
-			ctx, http.MethodPost,
-			baseURL+"/v1/chat/completions", &buf,
-		)
-		if err != nil {
-			return openaiResponse{}, fmt.Errorf("create request: %w", err)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-
-		// Apply any provider-specific extra headers (e.g.
-		// X-Opencode-Session for the Zen provider).
-		for _, h := range extraHeaders {
-			for k, v := range h {
-				for _, val := range v {
-					req.Header.Set(k, val)
-				}
-			}
-		}
-
-		httpResp, err := client.Do(req)
-		if err != nil {
-			return openaiResponse{}, fmt.Errorf("http request: %w", err)
-		}
-
-		if httpResp.StatusCode >= 500 {
-			lastErr = fmt.Errorf(
-				"%s returned status %d", providerName, httpResp.StatusCode,
-			)
-			_, _ = io.Copy(io.Discard, httpResp.Body)
-			httpResp.Body.Close()
-			continue
-		}
-		if httpResp.StatusCode >= 400 {
-			// Limit and redact error body to prevent API key
-			// echo-back from leaking into logs.
-			bodyBytes, _ := io.ReadAll(io.LimitReader(httpResp.Body, 1024))
-			httpResp.Body.Close()
-			return openaiResponse{}, fmt.Errorf(
-				"%s returned status %d: %s",
-				providerName, httpResp.StatusCode,
-				redact.SecretString(string(bodyBytes)),
-			)
-		}
-
-		var openaiResp openaiResponse
-		if err := json.NewDecoder(httpResp.Body).Decode(&openaiResp); err != nil {
-			httpResp.Body.Close()
-			return openaiResponse{}, fmt.Errorf("decode response: %w", err)
-		}
-		httpResp.Body.Close()
-
-		return openaiResp, nil
-	}
-
-	return openaiResponse{},
-		fmt.Errorf("%s request failed after retry: %w", providerName, lastErr)
 }
 
 // GETs a model endpoint and decodes its JSON body into out, which
@@ -295,7 +205,7 @@ func buildOpenAIMessages(req ChatRequest) []openaiMessage {
 		// "developer" role per OpenAI docs. OpenAI auto-converts
 		// today, but using the correct role avoids future breakage.
 		role := "system"
-		if req.Model != "" && IsReasoningModel(req.Model) {
+		if IsReasoningModel(req.Model) {
 			role = "developer"
 		}
 		messages = append(messages, openaiMessage{
@@ -465,13 +375,4 @@ func extractContentPartsText(content any) string {
 	}
 
 	return strings.Join(texts, "\n")
-}
-
-// Strips trailing /v1 from a base URL so doOpenAIRequest does not
-// produce a double /v1 path.
-func normalizeBaseURL(baseURL string) string {
-	baseURL = strings.TrimSuffix(
-		strings.TrimRight(baseURL, "/"), "/v1",
-	)
-	return baseURL
 }

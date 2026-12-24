@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"shmorby/internal/audit"
@@ -35,9 +36,21 @@ type sudoArgs struct {
 	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
 }
 
-// SudoTool implements Tool for sudo -n command execution.
+// SudoTool implements Tool for sudo command execution with
+// operator-configured authentication. The zero-value auth mode is
+// passwordless and keeps the existing sudo -n argv.
 type SudoTool struct {
 	ExecTool
+
+	authMu sync.Mutex
+	auth   SudoAuth
+
+	failMu      sync.Mutex
+	failures    int
+	lastFailure time.Time
+
+	gateOnce sync.Once
+	authGate chan struct{}
 }
 
 // Creates a SudoTool with the given permission level and executor.
@@ -71,8 +84,9 @@ func (s *SudoTool) PermLevel() string { return s.perm }
 // SetPerm updates the permission level at runtime.
 func (s *SudoTool) SetPerm(level string) { s.perm = level }
 
-// Parses args, executes sudo -n with timeout, truncates output, and
-// redacts secrets. Permission is enforced by the agent loop.
+// Parses args, runs the command with the configured auth mode and
+// timeout, truncates output, and redacts secrets. Permission is
+// enforced by the agent loop.
 func (s *SudoTool) Run(
 	ctx context.Context, args json.RawMessage,
 ) (string, error) {
@@ -101,9 +115,18 @@ func (s *SudoTool) Run(
 	defer cancel()
 
 	start := time.Now()
-	out, err := s.executor.Run(
-		cmdCtx, "sudo", "-n", "sh", "-c", a.Command,
-	)
+	mode := normalizeSudoAuth(s.sudoAuth().Mode)
+
+	var out []byte
+	var err error
+	var prompted bool
+	if mode == SudoAuthPasswordless {
+		out, err = s.runPasswordless(cmdCtx, a.Command)
+	} else {
+		out, prompted, err = s.runWithAuth(
+			cmdCtx, a.Command, mode,
+		)
+	}
 	elapsed := time.Since(start)
 
 	slog.Info("tool run",
@@ -111,6 +134,8 @@ func (s *SudoTool) Run(
 		"duration_ms", elapsed.Milliseconds(),
 		"exit", formatExitStatus(err),
 		"args", string(RedactArgs(args)),
+		"sudo_auth", mode,
+		"sudo_prompted", prompted,
 	)
 
 	auditErr := logAuditEvent(

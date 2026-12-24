@@ -15,6 +15,9 @@ func NewProvider(cfg config.Config) (Provider, error) {
 	case "ollama":
 		return newOllamaProvider(cfg.Ollama.BaseURL, cfg.Model, cfg), nil
 	case "openrouter":
+		if err := validateOpenRouterConfig(cfg); err != nil {
+			return nil, err
+		}
 		if cfg.OpenRouter.APIKey == "" {
 			return nil, fmt.Errorf(
 				"openrouter: OPENROUTER_API_KEY is required",
@@ -25,6 +28,9 @@ func NewProvider(cfg config.Config) (Provider, error) {
 			cfg.OpenRouter.APIKey, cfg.Model, cfg,
 		), nil
 	case "opencode_zen":
+		if err := validateOpencodeZenConfig(cfg); err != nil {
+			return nil, err
+		}
 		if cfg.OpencodeZen.APIKey == "" {
 			return nil, fmt.Errorf(
 				"opencode_zen: OPENCODE_ZEN_API_KEY is required",
@@ -39,6 +45,9 @@ func NewProvider(cfg config.Config) (Provider, error) {
 			cfg.Model, cfg,
 		), nil
 	case "openai":
+		if err := validateOpenAIConfig(cfg); err != nil {
+			return nil, err
+		}
 		if cfg.OpenAI.APIKey == "" {
 			if cfg.OpenAI.APIKeyEnv != "" {
 				if k := os.Getenv(cfg.OpenAI.APIKeyEnv); k != "" {

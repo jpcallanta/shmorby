@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -512,5 +513,73 @@ func TestMCPManager_ToolNameCollision_NoPanic(t *testing.T) {
 	// And it must still work.
 	if tool != builtin {
 		t.Error("want original tool instance preserved")
+	}
+}
+
+// TestHelperStdioServer runs a minimal stdio MCP server when re-exec'd
+// by TestMCPManager_StartStdio_ProcessSurvives.
+func TestHelperStdioServer(t *testing.T) {
+	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
+
+	srv := mcp.NewServer(
+		&mcp.Implementation{Name: "helper", Version: "1"},
+		nil,
+	)
+	srv.AddTool(&mcp.Tool{
+		Name:        "ping",
+		Description: "Pings",
+		InputSchema: map[string]any{
+			"type": "object",
+		},
+	}, func(
+		ctx context.Context, req *mcp.CallToolRequest,
+	) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: "pong"},
+			},
+		}, nil
+	})
+
+	_ = srv.Run(context.Background(), &mcp.StdioTransport{})
+	os.Exit(0)
+}
+
+// TestMCPManager_StartStdio_ProcessSurvives verifies the stdio child
+// outlives startServer and still serves calls. Cancelling the context
+// that owns the process (exec.CommandContext) would kill it at startup.
+func TestMCPManager_StartStdio_ProcessSurvives(t *testing.T) {
+	reg := NewRegistry()
+	mgr := NewMCPManager(map[string]MCPServerConfig{
+		"helper": {
+			Command: os.Args[0],
+			Args: []string{
+				"-test.run=^TestHelperStdioServer$",
+			},
+			Env: []string{"GO_WANT_HELPER_PROCESS=1"},
+		},
+	}, reg)
+	defer mgr.Shutdown()
+
+	if err := mgr.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	tool, ok := reg.Lookup("helper_ping")
+	if !ok {
+		t.Fatal("want registered tool helper_ping")
+	}
+
+	out, err := tool.Run(
+		context.Background(), json.RawMessage(`{}`),
+	)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if out != "pong" {
+		t.Errorf("want %q, got %q", "pong", out)
 	}
 }

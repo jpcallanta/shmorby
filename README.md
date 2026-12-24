@@ -4,7 +4,7 @@ Shmorby is an AI sysadmin agent that operates infrastructure via shell,
 SSH, sudo, and AWS CLI commands. It handles deployment, configuration,
 monitoring, and diagnostics — like a senior SRE you can talk to.
 
-> **⚠️ Read [WARNING.md](WARNING.md) before use.** Shmorby can execute arbitrary
+> **⚠️ Read [NOTICE.md](NOTICE.md) before use.** Shmorby can execute arbitrary
 > commands on your systems. The author(s) are not liable for damage, data loss,
 > or security breaches.
 >
@@ -15,7 +15,7 @@ monitoring, and diagnostics — like a senior SRE you can talk to.
 
 | Requirement | Notes |
 |-------------|-------|
-| Go 1.25+ | For building from source |
+| Go 1.25+ | For building from source (`./install.sh` requires 1.26+) |
 | Linux/macOS | Supported (x86_64, arm64) |
 | Windows 10/11 | Experimental (amd64, arm64); Windows Terminal recommended |
 | LLM provider | One of: Ollama (local, free), OpenAI, OpenRouter, OpenCode Zen |
@@ -29,7 +29,7 @@ monitoring, and diagnostics — like a senior SRE you can talk to.
 git clone https://github.com/pwnderpants/shmorby
 cd shmorby
 ./install.sh  # deps, build, install to ~/.local/bin, pull embedding
-shmorby
+shmorby --model llama3.2  # needs the printed bin dir on PATH
 ```
 
 ```powershell
@@ -37,12 +37,16 @@ shmorby
 git clone https://github.com/pwnderpants/shmorby
 cd shmorby
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\install.ps1  # deps, build to %LOCALAPPDATA%\shmorby, pull embedding
-.\shmorby.exe
+.\install.ps1  # deps, build, install, pull embedding
+.\bin\shmorby.exe --model llama3.2
 # Requires mingw for CGO: choco install mingw
 ```
 
-Or build from source and run directly (below).
+Or build from source and run directly (below). Direct builds do not
+create the data directory, and the first run needs it for the log file:
+`mkdir -p ~/.local/share/shmorby` (or `$XDG_DATA_HOME/shmorby`) on
+Unix, `New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\shmorby"`
+on Windows. The installers create it for you.
 
 ### With Ollama (local, free)
 
@@ -56,7 +60,7 @@ ollama serve &
 git clone https://github.com/pwnderpants/shmorby
 cd shmorby
 go build -o shmorby ./cmd/shmorby
-./shmorby
+./shmorby --model llama3.2
 
 # 3. Type a task
 # ❯ check disk usage on this host
@@ -105,7 +109,7 @@ go build -o shmorby ./cmd/shmorby
 | Config value | `ollama` |
 | API key | _none_ (runs locally) |
 | Default URL | `http://127.0.0.1:11434` |
-| Default model | `llama3.2` |
+| Model | _none_ — set `model` in config or pass `--model` |
 | Note | Ollama must be running (`ollama serve`) |
 
 ### OpenAI
@@ -115,22 +119,95 @@ go build -o shmorby ./cmd/shmorby
 | Config value | `openai` |
 | API key | `openai.api_key` in YAML |
 | Recommended | `gpt-5.6-sol`/`terra`/`luna` |
-| Other | `gpt-5.4`, `gpt-5.4-mini`, `gpt-4.1`, `o3`, `o4-mini` |
-| Azure | Set `openai.base_url` to your Azure endpoint |
+| Other | `gpt-6*`, `gpt-5.4`, `gpt-5.4-mini`, `gpt-4.1`, `o3`, `o4-mini` |
+| Azure | `openai.platform: azure` with `openai.base_url` |
+| Azure auth | `openai.auth`: `api_key` (default) or `bearer` |
+| API | `openai.api`: `auto` (default), `chat`, or `responses` |
 | Tools limit | 128 per request (OpenAI hard cap); excess tools are dropped |
 
-> OpenAI's Chat Completions API rejects requests with more than 128
-> tools. When more are registered (e.g. many MCP servers), Shmorby
-> keeps the first 128 (built-in tools before MCP tools) and logs a
-> warning. Disable unused MCP servers for full coverage.
+> OpenAI's APIs reject requests with more than 128 tools. When more
+> are registered (e.g. many MCP servers), Shmorby keeps the first 128
+> (built-in tools before MCP tools) and logs a warning. Disable unused
+> MCP servers for full coverage.
 
 ```yaml
 provider: openai
 model: gpt-5.6-sol
 openai:
+  api: auto
   api_key: sk-proj-...
+  reasoning_effort: ""  # optional global override
   timeout: 120
+
+# Optional per-model override takes precedence over the global value.
+models:
+  gpt-6-astra:
+    reasoning_effort: high
+    api: responses  # optional per-model transport override
 ```
+
+With `api: auto`, Shmorby uses Responses for models that require it
+(e.g. GPT-6 Astra and GPT-6.1/6.2) and Chat Completions otherwise.
+GPT-5.4/5.5/5.6 and GPT-6 Sol/Luna tool calls on Chat Completions send
+`reasoning_effort: none` automatically. Set `reasoning_effort` globally
+or under `models.<id>` to override that default. Use a Responses model (or
+`api: responses`) when overriding to a non-`none` effort with tools.
+`api: responses` selects Responses for every OpenAI model; `api: chat`
+forces Chat Completions and
+fails before a request when tools are used with a Responses-only model.
+A `models.<id>.api` value overrides both `openai.api` and the model
+capability table; the key must be the exact user-facing model ID.
+Azure deployments or compatible gateways that do not expose
+`/v1/responses` should use `api: chat` with a model that supports tools
+on Chat Completions. Responses requests always include `store: false`
+and send `strict: false` for function tools.
+
+| OpenAI model family | `api: auto` tool transport |
+|---|---|
+| GPT-5.4/5.5/5.6, GPT-6 Sol/Luna | Chat Completions (`none` effort) |
+| GPT-6 Astra/Cyber, GPT-6.1 and GPT-6.2 | Responses |
+| Other supported models | Chat Completions (provider default) |
+
+Invalid `api` or `reasoning_effort` values fail at startup. In the TUI,
+the model selector offers reasoning effort choices only when the selected
+provider/model supports them; per-model choices persist under
+`models.<id>.reasoning_effort`. `/context model` shows the resolved transport
+and tool capability, and
+switching to a model that cannot call tools on the current transport
+prints a warning.
+
+Azure OpenAI v1 uses the same provider and transport settings. Set
+`openai.platform: azure` and point `openai.base_url` at the resource
+endpoint, with or without the `/openai/v1` suffix:
+
+```yaml
+provider: openai
+model: my-deployment
+openai:
+  platform: azure
+  base_url: https://my-resource.openai.azure.com/openai/v1
+  api_key: ...
+  auth: api_key       # api_key (default) or bearer
+  api: auto
+```
+
+The deployment name is sent unchanged as the model ID, so `model` or
+`/model` must name the deployment. Chat Completions uses
+`/openai/v1/chat/completions`; Responses uses
+`/openai/v1/responses`. The v1 preset never sends a dated
+`api-version` query parameter. `auth: bearer` sends a pre-issued Entra
+access token from `openai.api_key` or `openai.api_key_env`; automatic
+Entra token acquisition and refresh is not implemented. Older Azure
+API versions and preview endpoints that require `api-version` are not
+supported by this preset. See
+[docs/openai-compatible-transports.md](docs/openai-compatible-transports.md)
+for the full platform and transport matrix.
+
+Azure's model endpoint does not report a context window. For a
+deployment name that is not a known OpenAI model ID, set
+`models.<deployment>.context_window` (and optionally
+`max_output_tokens`) or shmorby falls back to
+`context.fallback_context_window`.
 
 ### OpenRouter
 
@@ -139,6 +216,15 @@ openai:
 | Config value | `openrouter` |
 | API key | `openrouter.api_key` in YAML |
 | Models | Any [OpenRouter model](https://openrouter.ai/models) |
+| API | `openrouter.api`: `auto` (default), `chat`, or `responses` |
+
+`api: auto` (default) keeps Chat Completions because OpenRouter text
+models advertise both transports; set `api: responses` to use the
+stateless Responses API at `/api/v1/responses`. Requests preserve full
+`vendor/model` IDs and always send `store: false`; `previous_response_id`
+is never sent. Both Chat Completions and Responses support streaming.
+Per-model `models.<id>.reasoning_effort` applies to Responses requests,
+and `models.<id>.api` overrides `openrouter.api` for that model.
 
 ### OpenCode Zen
 
@@ -147,6 +233,28 @@ openai:
 | Config value | `opencode_zen` |
 | API key | `opencode_zen.api_key` in YAML |
 | Default URL | `https://opencode.ai/zen` |
+| API | `opencode_zen.api`: `auto` (default), `chat`, or `responses` |
+| Models | `opencode/<model>` for Zen; `opencode-go/<model>` for Go |
+
+The TUI Platform pane exposes `opencode-go` as a route choice alongside
+`opencode_zen`. Both use the `opencode_zen` config provider; the model ID
+prefix preserves the selected route. In the TUI,
+`/platform opencode-go` selects Go; the REPL accepts provider names only.
+
+With `api: auto`, Shmorby uses the Responses API for models that
+require it (for example GPT-6.2 Astra) and Chat Completions otherwise.
+`api: responses` forces Responses for every model; `api: chat` keeps
+the existing Chat Completions behavior. `opencode/` and
+`opencode-go/` prefixes are stripped from the model ID, and Go models
+use the `/zen/go` endpoint. Go requests require `X-Opencode-Session`;
+a missing session ID fails before the request. Responses requests
+always include `store: false`. Both Chat Completions and Responses
+support streaming. Per-model `models.<id>.reasoning_effort` is sent as
+`reasoning.effort` on Zen/Go Responses requests; `openai.reasoning_effort`
+does not apply. `models.<id>.api` overrides `opencode_zen.api` for that
+model. With `api: chat`, tools on a Responses-only model fail before
+HTTP and model info reports tools unsupported. Invalid per-model effort
+or transport values fail at startup.
 
 ## Configuration
 
@@ -184,19 +292,24 @@ User data includes `memory.db`, `audit.db`, `sessions.db`,
 shmorby [flags]
 
 --validate              Validate config and exit
---provider string       LLM provider: openrouter, opencode_zen, openai, ollama (default "ollama")
---model string          Model name (default "llama3.2")
+--provider string       LLM provider: openrouter, opencode_zen, openai, ollama
+                        (empty = config value; config default "ollama")
+--model string          Model name (no default; set here or in config)
 --config string         Config file path
 --scope-file string     Operational context markdown (SCOPE.md)
---agent string          Agent mode: operate, diagnose, chat, code (default "operate")
---system-prompt-file    Override system prompt file
+--agent string          Agent mode: operate, diagnose, chat, code
+                        (empty = `agent.default`, default "operate")
+--system-prompt-file string  Override system prompt file
 --no-tui                Disable TUI, use plain stdin/stdout REPL
 --log-level string      Log level: debug, info, warn, error (default "info")
 -c, --continue          Resume the most recent session for this directory
 -s, --session string    Resume a specific session by id
---version               Print version and exit
 
 Subcommands:
+  config get <path>       Print an effective config value [--origin]
+  config set <path> <val> Validate and persist a config value
+  config unset <path>     Remove a config override
+  config path             Print the selected config file
   config migrate          Merge missing config fields from defaults
                           (exhaustive: --dry-run lists every absent
                           enabled=false and non-empty default)
@@ -218,8 +331,37 @@ Subcommands:
   ledger get <section>    Print a ledger section as JSON
   ledger set <section>    Replace a ledger section with JSON
   ledger delete <section> Remove a ledger section
-  doctor                  Run self-diagnostics and report tool health
+  doctor [--config path]  Run self-diagnostics and report tool health
 ```
+
+### Runtime configuration updates
+
+`/set <path> <value>` and `shmorby config set <path> <value>` use the
+same config-key registry. Every YAML config key is accepted: values that
+can be updated safely take effect immediately; other values are saved and
+reported as `restart to apply`. Maps and objects accept inline YAML, for
+example `/set --yaml mcp.servers.db '{command: npx, args: ["-y", pkg]}'`.
+
+Interactive changes persist to the selected YAML source. The target order
+is `--config`, an existing `./shmorby.yaml`, then the user config file;
+`--file` selects a specific file. The system config is never modified.
+Writes patch only the selected YAML path, preserving unrelated comments
+and formatting. They are atomic, serialized across processes, and reject
+stale edits to the same key unless `--force` is used. A failed disk write
+leaves a live change in place and reports `applied; NOT saved`.
+
+Use `/set --session <path> <value>` for a session-only value, `/unset
+<path>` to remove an override, and `shmorby config get <path> --origin`
+to inspect the effective value and its source. Literal secrets are not
+persisted by `/set` unless `/set --save apikey <value>` is explicit;
+`shmorby config set` is itself an explicit save. Secret values are omitted
+from help, audit, and config-update events, and secret-bearing files are
+restricted to mode `0600`.
+
+Provider, model, and agent changes also update session metadata. New
+sessions use YAML defaults; resumed sessions prefer their saved metadata.
+Configuration remains in YAML. SQLite is still used for session,
+execution, approval, audit, and memory data.
 
 ### Self-diagnostics (`shmorby doctor`)
 
@@ -230,7 +372,7 @@ runs all on demand and prints a table:
 CHECK          STATUS   DURATION  DETAILS
 ------------------------------------------------------------
 local-exec     ok            4ms  exec echo ok
-sudo           degraded     12ms  sudo: a password is required
+sudo           ok            8ms  password prompt available (not validated)
 ssh            ok            2ms  ssh client present
 provider       ok           18ms  ollama http://127.0.0.1:11434 -> 200
 webfetch       ok           45ms  GET https://example.com/ -> 200
@@ -244,25 +386,32 @@ xdg             ok            0ms  data/config all writable
 ------------------------------------------------------------
 ```
 
-**External checks** (original): local exec, sudo, ssh client, provider
-API reachability, web fetch, and aws CLI.
+**External checks**: local exec, sudo, ssh client, provider API
+reachability, web fetch, and aws CLI.
 
-**Internal checks** (new):
+**Internal checks**:
 - `memory-sqlite` — SQLite memory DB integrity (`PRAGMA integrity_check`),
   read/write probe, file size. Skipped (ok) when no path configured or DB
   not yet created.
 - `memory-ollama` — Ollama `/api/embed` endpoint probe (independent of the
-  generic `/api/tags` provider check). Only runs when `provider == "ollama"`;
-  skipped otherwise.
+  generic `/api/tags` provider check). Only runs when the memory
+  embedding provider is `ollama`; skipped otherwise.
 - `ledger` — Encrypted ledger file presence, permissions (must be `0600`
   on Unix; Windows relies on inherited ACLs), decryptability, and entry
   count. No secrets are exposed in output.
 - `audit-sqlite` — SQLite audit DB integrity, entry count, file size.
   Skipped (ok) when no path configured or DB not yet created.
-- `config` — Config file parses as valid YAML, required fields present
-  (`provider`, `model`), warns on unknown provider values.
+- `config` — Validates the selected file against the config schema,
+  reports a missing `provider` as degraded, and surfaces an unset `model`
+  or missing default-backed fields as informational. Missing fields include
+  a `shmorby config migrate` hint.
 - `xdg` — `$XDG_DATA_HOME` and `$XDG_CONFIG_HOME` (with `~/.local/share`
   and `~/.config` fallbacks) all exist and are writable.
+
+Use `shmorby doctor --config <path>` to inspect a non-default config.
+Schema errors, including unknown top-level keys and invalid sudo
+authentication, are reported by the `config` check. Missing
+default-backed fields are informational and do not degrade the check.
 
 Degraded tooling is also surfaced as a structured diagnostic at the top
 of agent responses (`> ⚠ degraded tooling detected — run ` + "`shmorby doctor`" + ` for details`) via `internal/health.Degraded{Tool, Reason, Duration}` wrapping `OSExecutor.Run`, `SSHTool.Run`, `AWSTool`, and web tools. `context.DeadlineExceeded` → `timeout`, auth failures → `auth/creds`, etc. Thin wrapper; no behavior change to successful paths.
@@ -278,7 +427,9 @@ to date.” `migrate --file <path>` preserves comments and permissions
 a blank mapping (not `null`). Unknown user keys are preserved. Type
 mismatches (user scalar vs default mapping, e.g. `tools: "oops"`) are
 surfaced as `+ <path> (type mismatch: expected mapping)` via
-`--dry-run` instead of silent ignore.
+`--dry-run` instead of silent ignore. The legacy `tui.navigation` section
+is renamed to `tui.nav`; custom legacy values are retained unless the
+current key already has a non-default value.
 
 Zero-value handling: `enabled=false` is intentionally injected so
 `migrate` and `config show` agree; empty `api_key`, `models: {}`,
@@ -292,17 +443,17 @@ See [`examples/shmorby.yaml`](examples/shmorby.yaml) for:
 
 | Section | Purpose |
 |---------|---------|
-| `memory` | SQLite + vectors, embedding, auto-capture, tag rules |
+| `memory` | SQLite + vectors, embedding, auto-capture, context budget |
 | `context` | Token estimation, compression, offload-to-memory |
-| `models` | Per-model context window, max output, `supports_vision` overrides |
-| `tui` | Theme, external theme files, glamour, logging panel |
+| `models` | Per-model context, output, effort, and vision overrides |
+| `tui` | Theme, theme files, glamour, logs, navigation, status labels |
 | `tools.websearch` | Web search via SearXNG/Exa (disabled by default) |
 | `tools.webfetch` | URL fetching for page content (disabled by default) |
-| `mcp` | MCP servers (subprocess or remote HTTP); tools per server |
+| `mcp` | MCP servers; one entry per server, tools as `<server>_<tool>` |
 | `audit` | SQLite audit records, delivery mode, and integrity chain |
 | `session` | Conversation persistence, resume, retention (see below) |
 | `ledger` | Encrypted environment ledger; agent tools + context injection |
-| `code` | Project root anchoring for code mode file tools |
+| `code` | Project root anchoring for file and search tools |
 
 ### Theming
 
@@ -322,7 +473,7 @@ tui:
 
 Theme file format — each theme is a palette of hex colors in
 `#rrggbb` form; all 25 palette roles are required (see the `Palette`
-type in `internal/tui/styles/theme.go` for the full role list):
+type in `internal/tui/theme.go` for the full role list):
 
 ```yaml
 themes:
@@ -434,10 +585,12 @@ bloating the execution row. Audit entries include the transcript
 input ID, tool-call ID, and execution ID; permission decisions also
 link any approval ID. Every tool call records a permission decision,
 including policy allows, defaults, and calls covered by allow-all.
-The `decision_source` values include `rule_allow`, `rule_deny`,
-`human_allow`, `human_deny`, `allow_all`, `default_allow`, and
-`timeout_deny`. `shmorby audit list --execution <id>` filters entries;
-`--approval <id>` lists a permission decision by approval. The TUI
+The `decision_source` values include `tool_allow`, `tool_deny`,
+`tool_not_found`, `rule_allow`, `rule_deny`, `human_allow`,
+`human_deny`, `allow_all`, `default_allow`, `timeout_deny`, and
+`audit_failure`. `shmorby audit list --execution <id>` filters entries;
+`--approval <id>` lists a permission decision by approval, and
+`--decision <allow|allow_all|deny>` filters by decision. The TUI
 lists durable rows with `/executions` (optionally `all` or a status)
 rather than relying only on in-memory events. Interactive permission
 requests and decisions are stored synchronously in the
@@ -506,10 +659,22 @@ sessions:
   extended keys. In default `tmux` or terminal setups that do not differentiate
   `Shift+Enter` from `Enter`, use `Ctrl+J` to insert newlines without
   submitting.
-- **Output navigation:** Use `PgUp`/`PgDn` or mouse scrolling to inspect
-  output. In viewport selection mode (entered via mouse click or drag), single
-  keys `g`/`G` scroll to top/bottom, `j`/`k` scroll line-by-line, and `d`/`u`
-  (or `Ctrl+D`/`Ctrl+U`) scroll half-page down/up.
+- **Output navigation:** In inline mode (`tui.fullscreen: false`) finished
+  output is written once to the terminal's native scrollback above the live
+  frame, so terminal and multiplexer copy mode (`tmux` `prefix+[`, herdr
+  `prefix+e`), wheel scrolling, and the outer terminal's own pager all reach
+  the full transcript. Inside the app, `PgUp`/`PgDn` scroll the live viewport;
+  in viewport selection mode (entered via mouse click or drag), single keys
+  `g`/`G` scroll to top/bottom, `j`/`k` scroll line-by-line, `d`/`u` (or
+  `Ctrl+D`/`Ctrl+U`) scroll half-page down/up, and `Home`/`End` jump to
+  top/bottom. A click-drag selection copies every output entry the drag
+  touches.
+- **Fullscreen mode has no scrollback:** `tui.fullscreen: true` (the default)
+  runs on the terminal's alternate screen, which by design keeps no history.
+  Only the live frame is visible and `PgUp`/`PgDn` scroll it in-app; the
+  terminal's copy mode and wheel see nothing. Use `/tui` or `/set
+  tui.fullscreen false` to switch to inline mode at runtime — no restart
+  needed — when you need the transcript in the scrollback.
 - **OSC-52 clipboard:** Headless clipboard copying emits OSC-52 escape
   sequences. Under `tmux` (≥ 3.2), sequences are automatically wrapped with
   DCS passthrough envelopes (`\033Ptmux;\033...`) to reach the host terminal.
@@ -520,7 +685,24 @@ sessions:
   selection inside the TUI viewport. When enabled, terminal mouse events are
   captured by the TUI, which bypasses native terminal / tmux copy-mode
   selection unless holding `Shift` (supported by many terminal emulators,
-  e.g. Windows Terminal, iTerm2, kitty, xterm, and tmux mouse mode).
+  e.g. Windows Terminal, iTerm2, kitty, xterm, and tmux mouse mode). With
+  mouse tracking off the terminal/multiplexer owns the wheel, which scrolls
+  the native scrollback in inline mode and does nothing useful in fullscreen
+  mode.
+
+### Herdr integration
+
+When shmorby runs in a Herdr pane, it automatically reports `idle`,
+`working`, and `blocked` state, registers a restore command for persisted
+sessions, and releases the pane on exit. No configuration is needed;
+the integration is inactive outside Herdr. Session restore commands
+require Herdr 0.9.2 or newer and `shmorby` must be available on `PATH`.
+Without those restore requirements, state reporting and release still work.
+
+To verify the integration in a Herdr pane, run
+`herdr pane get "$HERDR_PANE_ID"` and `herdr agent list`. A named Herdr
+session can be stopped and restarted to check that the persisted shmorby
+session is restored.
 
 ### Web search and fetch configuration
 
@@ -580,21 +762,35 @@ tools:
 | Command | Description |
 |---------|-------------|
 | `/help` | Show help overlay with keybindings, commands, modes |
-| `/set <param> <value>` | Override a config parameter at runtime |
+| `/set [options] <path> <value>` | Set a config value; persist by default |
+| `/unset [options] <path>` | Remove a config override |
+| `/config path` | Show the selected config file |
 | `/quit` | Exit shmorby |
 | `/reset` | Clear conversation history |
-| `/model` | Show current model and list available models |
-| `/model <name>` | Switch LLM model |
-| `/platform <name>` | Switch LLM provider |
-| `/apikey` | Set API key for current provider (input masked) |
+| `/model` | Show or select the model |
+| `/model <name>` | Switch LLM model directly |
+| `/platform` | Open the platform/model selector on Platform |
+| `/platform <name>` | Switch LLM provider directly |
+| `/apikey` | Set API key for current provider (masked in REPL) |
 | `/agent <mode>` | Switch agent mode (operate, diagnose, chat, code) |
 | `/scope` | Show loaded scope context and size |
 | `/memory` | Memory management (search, forget, clear, stats) |
-| `/context` | Token usage and compression stats |
+| `/context` | Token usage, compression, and model info |
 | `/executions [all\|status]` | List durable executions from the session DB |
 | `/cancel <id>` | Cancel a running execution by ID |
 | `/log <level>` | Set log verbosity (debug, info, warn, error) |
-| `/tui` | Toggle fullscreen mode |
+| `/tui` | Toggle fullscreen mode (TUI) |
+
+In the TUI, `Ctrl+O`, `/model`, and `/platform` open one
+keyboard-driven selector. Filter the active pane by typing, use Tab to move
+between Platform, Model, and available Reasoning choices, and press Enter to
+apply the selection. Model catalogs load asynchronously; direct
+`/model <name>` and `/platform <name>` commands remain available.
+
+`/executions` and `/tui` are TUI-only. `/apikey` differs by
+frontend: the REPL ignores inline keys and uses a masked prompt, while the
+TUI takes `/apikey <key>` inline, so the key is visible on screen and in
+scrollback.
 
 In the TUI, `Ctrl+Z` safely suspends shmorby and restores the terminal to the
 shell. Run `fg` to resume it.
@@ -604,18 +800,23 @@ shell. Run `fg` to resume it.
 ### Operate (default)
 
 Full shell, SSH, sudo, and AWS tool access. Also includes the `find`
-tool (glob-based file search), the `task` tool (parallel subagent
-dispatch), any MCP server tools when configured, plus `websearch` and
-`webfetch` when enabled. Follows the observe → plan → execute → verify
-cycle.
+tool (glob-based file search, confined to the project root), the `task`
+tool (parallel subagent dispatch), any MCP server tools when configured,
+the file and search tools (`file_read`, `file_edit`, `file_write`,
+`grep`) gated by their permissions and confined to the project root,
+`ledger_get`/`ledger_set` when the ledger is enabled, and
+`websearch`/`webfetch` when enabled. Follows the observe → plan →
+execute → verify cycle.
 
 ### Diagnose
 
-Read-only inspection with `websearch` and `webfetch` available when enabled.
-Shell is restricted by a mutating-command guard that blocks `rm`, `mv`, `dd`,
-`mkfs`, package install/remove, systemctl start/stop, redirects to `/etc`,
-`chmod`/`chown` on sensitive paths, `eval`, command substitution and
-`curl`/`wget` piped to a shell.
+Read-only inspection. The tool set is `shell`, `ssh`, `sudo`, `aws`,
+`ledger_get` (when the ledger is enabled), plus `websearch` and
+`webfetch` when enabled. Shell, `sudo`, and `ssh` commands are
+restricted by a mutating-command guard that blocks `rm`, `mv`, `dd`,
+`mkfs`, package install/remove, systemctl start/stop, redirects to
+`/etc`, `chmod`/`chown` on sensitive paths, `eval`, command
+substitution and `curl`/`wget` piped to a shell.
 
 ### Chat
 
@@ -628,13 +829,16 @@ config. See `examples/shmorby.yaml` for configuration.
 
 Coding agent mode for reading, editing, writing, and reasoning about
 codebases. Advertises `file_read`, `file_edit`, `file_write`, `find`,
-`grep`, `shell`, and `task` tools. Useful for software development tasks
-like code review, refactoring, bug fixes, and feature implementation.
-The agent follows a read-before-write workflow and produces minimal diffs.
+`grep`, `shell`, and `task` tools, plus `websearch`/`webfetch` when
+enabled. Useful for software development tasks like code review,
+refactoring, bug fixes, and feature implementation. The agent follows
+a read-before-write workflow and produces minimal diffs. Code mode is
+a restricted profile: it does not advertise `ssh`, `sudo`, `aws`,
+ledger, or MCP tools.
 
 **Project root anchoring** (like opencode): the directory shmorby is
-launched from becomes the project root. File tools are confined to the
-root — paths that resolve outside it are rejected, and symlinks are
+launched from becomes the project root. File and search tools are confined
+to the root — paths that resolve outside it are rejected, and symlinks are
 evaluated so `../` + symlink escapes cannot bypass the boundary. To
 operate on a specific path outside the root, add a glob to
 `code.allowed_patterns`. Blocked patterns (`.git/`, `vendor/`,
@@ -679,8 +883,8 @@ According to NOAA, the 2026 Antarctic ozone hole...
 
 ## Permission system
 
-Permissions gate shell, SSH, sudo, AWS, subagent, MCP, and file
-tools:
+Permissions gate shell, SSH, sudo, AWS, subagent, MCP, web, ledger,
+and file tools:
 
 | Permission | Default | Effect |
 |------------|---------|--------|
@@ -692,6 +896,8 @@ tools:
 | `mcp` | ask | Gates MCP tools (when `mcp.servers` set) |
 | `websearch` | ask | Follows `shell` perm; disabled by default |
 | `webfetch` | ask | Follows `shell` perm; disabled by default |
+| `ledger_get` | ask | Follows `shell` perm (read-only) |
+| `ledger_set` | ask | Follows `shell` perm (mutating) |
 | `find` | allow | Gates glob file search tool |
 | `file_read` | allow | Gates file-read tool (read-only) |
 | `file_edit` | ask | Gates file-edit tool |
@@ -702,18 +908,20 @@ Set in the `permission` section of config. Options: `allow`, `ask`, `deny`.
 
 ### Interactive prompts
 
-When `permission.interactive` is `true` (default `true`), tools with `ask`
-level show an inline y/n/a prompt:
+Tools with `ask` level show an inline y/n/a prompt:
 
 - **y** — allow this tool call
 - **n** — deny this tool call
 - **a** — allow subsequent calls for this tool in the current turn
 
-Prompts appear in the TUI (inline) or REPL (stdin). When `interactive` is
-`false`, `ask` tools default to allow (v1 backward-compatible behavior).
-Interactive decisions are persisted with their execution link; timeout
-and restart recovery deny rather than allow. The audit trail records
-who made each decision, its source, and any scope grant.
+Prompts appear in the TUI (inline) or REPL (stdin). Interactive decisions
+are persisted with their execution link; timeout and restart recovery deny
+rather than allow. The audit trail records who made each decision, its
+source, and any scope grant.
+
+`permission.interactive` is still accepted in config and via `/set`, but
+it is not currently consulted when deciding whether to prompt: `ask`
+tools prompt in both frontends regardless of its value.
 
 ### Permission presets
 
@@ -730,8 +938,8 @@ Built-in command-level presets (see `internal/tools/presets.go`):
 | `aws` | Allows describe/ls, gates S3 delete, blocks instance termination |
 | `sudo` | Gates `sudo` service/user commands, blocks user deletion |
 
-Custom presets can be added in `permission.presets` and override built-ins.
-Custom rules (`permission.rules`) take precedence over presets.
+`permission.presets` lists built-in preset names; unknown names are
+ignored. Custom rules (`permission.rules`) take precedence over presets.
 
 ### Custom rules
 
@@ -749,11 +957,53 @@ permission:
 Rules use glob matching. The first matching rule wins. Tool-level `deny`
 always wins regardless of rules.
 
+### Sudo authentication
+
+The `sudo` tool is disabled by default. When enabled, authentication
+is configured by `tools.sudo.auth`:
+
+```yaml
+tools:
+  sudo:
+    enabled: true
+    auth: prompt          # passwordless | prompt | file | askpass
+    password_file: ""     # auth: file; regular 0600 file owned by you
+    askpass: ""           # auth: askpass; absolute helper path
+```
+
+| Mode | Credential path |
+|------|-----------------|
+| `passwordless` (default) | `sudo -n` only; requires NOPASSWD. |
+| `prompt` | Masked TUI/REPL prompt, out-of-band from the model. |
+| `file` | Regular 0600 file owned by you, at most 4 KiB. |
+| `askpass` | `SUDO_ASKPASS` helper; password never enters Shmorby. |
+
+The tool probes `sudo -n true` first. A valid sudo timestamp avoids any
+credential access. Otherwise it validates once with `sudo -v`, probes
+again under `LC_ALL=C`, then runs the command with `sudo -n` and the
+caller's locale unchanged. A single `sudo -S`/`sudo -A` fallback covers
+an expiry race. There are no
+password retries: three consecutive rejections trigger a 60-second
+backoff.
+
+Passwords are never accepted as tool arguments and never returned to
+the model. Prompt responses are not logged, audited, persisted in
+sessions or memory, or placed in argv or the environment. `auth: file`
+rejects symlinks, wrong owners, group/other permissions, NUL bytes, and
+oversized files. `auth: askpass` requires an absolute, executable
+helper that is not writable by group or other; the helper is trusted
+code running as you. On Windows only `passwordless` is accepted.
+
+On a headless or piped REPL, `auth: prompt` fails closed. Use `file` or
+`askpass` for automation.
+
 ### Blast radius
 
-- **sudo** — requires `sudo -n` (non-interactive). Passwordless sudo must
-  be configured. On Windows `sudo` is disabled by default (`tools.sudo`
-  `enabled: false`); use `gsudo` manually if needed.
+- **sudo** — authentication is configured by `tools.sudo.auth`
+  (`passwordless` by default). NOPASSWD is no longer required; use
+  `prompt`, `file`, or `askpass` for password-based sudo. On Windows
+  `sudo` is disabled by default (`tools.sudo` `enabled: false`) and
+  password modes are rejected; use `gsudo` manually if needed.
 - **ssh** — uses `BatchMode=yes` and `StrictHostKeyChecking=accept-new`.
   Requires SSH key-based auth. OpenSSH ships on Windows 10 1809+;
   smoke-tested via `install.ps1`.
@@ -809,3 +1059,15 @@ uses `powershell -NoProfile -NonInteractive -Command`,
 `cmd /d /c`, or `bash -c` derived from
 `agent.shell`. Empty `agent.shell` prefers `pwsh` over
 `powershell` when in `PATH`, else `%ComSpec%`.
+
+## License
+
+Shmorby is free software under the [GNU General Public License,
+version 3 or later](LICENSE) (`GPL-3.0-or-later`). There is no
+warranty; see [LICENSE](LICENSE) sections 15-17 and the summary in
+[NOTICE.md](NOTICE.md).
+
+The Go modules linked into the binary are licensed separately under
+MIT, BSD-3-Clause, Apache-2.0, and MPL-2.0. Copyright notices and full
+license texts are in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

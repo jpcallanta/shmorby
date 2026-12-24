@@ -6,7 +6,6 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"shmorby/internal/agent"
-	"shmorby/internal/tui/styles"
 )
 
 // HelpModel manages the full-screen help overlay.
@@ -148,17 +147,17 @@ func helpContent(mode string, params []agent.ParamInfo) []helpSection {
 				"  /help              Show this screen",
 				"  /executions        List durable executions",
 				"  /cancel <id>       Cancel a running execution",
-				"  /set <param> <value>  Override a config parameter",
-				"  /quit, /reset      Exit / clear conversation history",
-				"  /model <name>      Switch LLM model",
-				"  /platform <name>   Switch LLM provider",
+				"  /tui               Toggle fullscreen mode",
+				"  /set <path> <value> · /unset <path>  Persist config changes",
+				"  /config path · /quit, /reset  Show target / exit / clear history",
+				"  /model [<name>]    Choose / switch model",
+				"  /platform [<name>]          Choose / switch platform",
 				"  /apikey <key>      Set API key for current provider",
 				"  /agent <mode>      Switch agent mode",
 				"  /scope             Show loaded scope context",
 				"  /memory            Memory management",
 				"  /context           Token usage and compression stats",
 				"  /log <level>       Set log verbosity",
-				"  /tui               Toggle fullscreen mode",
 			},
 		},
 		// Build CONFIG PARAMETERS section dynamically.
@@ -167,6 +166,7 @@ func helpContent(mode string, params []agent.ParamInfo) []helpSection {
 			title: "KEYBOARD SHORTCUTS",
 			lines: []string{
 				"  ctrl+h             Show this help",
+				"  ctrl+o             Choose platform and model",
 				"  ctrl+p             Command palette",
 				"  ctrl+r             Reverse-i-search input history",
 				"  ctrl+c             Quit shmorby",
@@ -176,11 +176,22 @@ func helpContent(mode string, params []agent.ParamInfo) []helpSection {
 				"  tab / shift+tab    Cycle agent modes (empty input)",
 				"  shift+enter/ctrl+j Insert newline",
 				"  pgup / pgdn        Scroll output by page",
-				"  up / down          Scroll output by line",
-				"  home / end         Top / bottom of output",
+				"  up / down          Scroll output by line (selection mode)",
+				"  home / end         Top / bottom (selection mode)",
 				"  g / G              Top / bottom (selection mode)",
 				"  j / k              Scroll down / up (selection mode)",
 				"  d / u              Half-page down / up (selection mode)",
+			},
+		},
+		{
+			title: "SCROLLBACK",
+			lines: []string{
+				"  inline mode        finished output scrolls into the",
+				"                     terminal's own scrollback (tmux copy",
+				"                     mode, wheel, outer terminal pager)",
+				"  fullscreen mode    alternate screen, so scrollback is",
+				"                     unreachable; pgup scrolls in-app only",
+				"  /tui               Switch between both modes live",
 			},
 		},
 		{
@@ -189,6 +200,8 @@ func helpContent(mode string, params []agent.ParamInfo) []helpSection {
 				"  shell              allow",
 				"  ssh                allow",
 				"  sudo               ask (default disabled)",
+				"  sudo auth          tools.sudo.auth (default " +
+					"passwordless)",
 				"  aws                ask (default disabled)",
 			},
 		},
@@ -202,8 +215,12 @@ func buildConfigParamsSection(params []agent.ParamInfo) helpSection {
 	lines := make([]string, 0, len(params)+1)
 	lines = append(lines, "  (key · current value · valid options)")
 	for _, p := range params {
-		line := fmt.Sprintf("  %-28s %-14s · %s",
-			p.Key, p.CurrentValue, p.ValidOptions)
+		options := p.ValidOptions
+		if p.RequiresRestart {
+			options += " (restart to apply)"
+		}
+		line := fmt.Sprintf("  %s · %s · %s",
+			p.Key, p.CurrentValue, options)
 		lines = append(lines, line)
 	}
 	return helpSection{
@@ -227,19 +244,19 @@ func helpLineCount(sections []helpSection) int {
 // renderHelpBody renders the styled help body lines for the given sections.
 // The title bar and footer are laid out separately by renderHelpOverlay,
 // so the returned slice is exactly the scrollable content.
-func renderHelpBody(sections []helpSection, theme styles.Theme) []string {
+func renderHelpBody(sections []helpSection, theme Theme) []string {
 	body := make([]string, 0, helpLineCount(sections))
 
 	for _, s := range sections {
-		sectionStyle := lipgloss.NewStyle().Foreground(styles.Mauve).Bold(true)
+		sectionStyle := lipgloss.NewStyle().Foreground(Mauve).Bold(true)
 		body = append(body, sectionStyle.Render("  "+s.title))
 
 		if s.title == "CONFIG PARAMETERS" {
 			paramKeyStyle := theme.PopupItem.Bold(true)
 			paramValStyle := lipgloss.NewStyle().
-				Foreground(styles.Teal)
+				Foreground(Teal)
 			paramOptStyle := lipgloss.NewStyle().
-				Foreground(styles.Overlay2)
+				Foreground(Overlay2)
 			for _, line := range s.lines {
 				// Header line: "(key · current value · valid options)"
 				if strings.HasPrefix(strings.TrimSpace(line), "(key") {
@@ -247,15 +264,12 @@ func renderHelpBody(sections []helpSection, theme styles.Theme) []string {
 						theme.PopupDesc.Render(line))
 					continue
 				}
-				// Format: "  %-28s %-14s · %s"
-				if len(line) >= 48 {
-					keyPart := strings.TrimSpace(line[2:30])
-					valPart := strings.TrimSpace(line[31:45])
-					optPart := strings.TrimSpace(line[48:])
+				fields := strings.SplitN(strings.TrimSpace(line), " · ", 3)
+				if len(fields) == 3 {
 					body = append(body,
-						paramKeyStyle.Render("  "+keyPart)+
-							paramValStyle.Render(" "+valPart)+
-							paramOptStyle.Render(" · "+optPart))
+						paramKeyStyle.Render("  "+fields[0])+" "+
+							paramValStyle.Render(fields[1])+" "+
+							paramOptStyle.Render("· "+fields[2]))
 				} else {
 					body = append(body,
 						theme.PopupDesc.Render(line))

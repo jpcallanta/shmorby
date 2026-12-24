@@ -5,9 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
-	"shmorby/internal/fileread"
+	"shmorby/internal/util"
 	"shmorby/internal/xdg"
 )
 
@@ -35,7 +36,8 @@ type LoadOptions struct {
 // Order (later wins):
 //  1. /etc/shmorby/config.yaml (Unix) or %ProgramData%\shmorby\config.yaml
 //     (Windows) — skipped if missing
-//  2. $XDG_CONFIG_HOME/shmorby/config.yaml (Unix) or %APPDATA%\shmorby\config.yaml
+//  2. $XDG_CONFIG_HOME/shmorby/config.yaml (Unix) or
+//     %APPDATA%\shmorby\config.yaml
 //     (Windows) — skipped if missing
 //  3. --config file                         (error if set but missing)
 //  4. ./shmorby.yaml in cwd                (skip if missing)
@@ -72,9 +74,11 @@ func Load(opts LoadOptions) (Config, error) {
 
 	// 3: --config file.
 	if opts.ConfigFile != "" {
-		b, err := fileread.ReadFileLimited(opts.ConfigFile, 0)
+		b, err := util.ReadFileLimited(opts.ConfigFile, 0)
 		if err != nil {
-			return Config{}, fmt.Errorf("load --config %q: read %w", opts.ConfigFile, err)
+			return Config{}, fmt.Errorf(
+				"load --config %q: read %w", opts.ConfigFile, err,
+			)
 		}
 		if err := yaml.Unmarshal(b, &cfg); err != nil {
 			return Config{}, fmt.Errorf("load --config %q: %w", opts.ConfigFile, err)
@@ -106,6 +110,10 @@ func Load(opts LoadOptions) (Config, error) {
 		cfg.Agent.Default = opts.Agent
 	}
 
+	cfg.Tools.Sudo.Auth = strings.ToLower(
+		strings.TrimSpace(cfg.Tools.Sudo.Auth),
+	)
+
 	if err := validateConfig(cfg); err != nil {
 		return Config{}, fmt.Errorf("load config: %w", err)
 	}
@@ -128,7 +136,7 @@ func loadYAMLIfExists(cfg *Config, path string) ([]byte, error) {
 // Reads a single YAML file into cfg. Unknown fields are ignored.
 // Uses size-limited reads to prevent OOM from oversized files.
 func loadYAML(cfg *Config, path string) ([]byte, error) {
-	b, err := fileread.ReadFileLimited(path, 0)
+	b, err := util.ReadFileLimited(path, 0)
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
@@ -168,6 +176,14 @@ func validateConfigFile(b []byte, path string) error {
 	if fileCfg.Audit.Delivery != "" {
 		if err := ValidateAuditDelivery(fileCfg.Audit.Delivery); err != nil {
 			line := findNestedKeyLine(root, "audit", "delivery")
+			return fmt.Errorf("%s:%d: %w", path, line, err)
+		}
+	}
+	if fileCfg.Tools.Sudo.Auth != "" {
+		if err := ValidateSudoAuthMode(
+			fileCfg.Tools.Sudo.Auth,
+		); err != nil {
+			line := findNestedKeyLine(root, "tools", "sudo", "auth")
 			return fmt.Errorf("%s:%d: %w", path, line, err)
 		}
 	}
@@ -276,6 +292,38 @@ func validateConfig(cfg Config) error {
 	}
 	if err := ValidateAuditDelivery(cfg.Audit.Delivery); err != nil {
 		return fmt.Errorf("audit.delivery: %w", err)
+	}
+	if cfg.OpenAI.Timeout < 0 {
+		return fmt.Errorf("openai.timeout must be >= 0, got %d",
+			cfg.OpenAI.Timeout)
+	}
+	if err := ValidateOpenAIPlatform(
+		cfg.OpenAI.Platform, cfg.OpenAI.BaseURL,
+	); err != nil {
+		return err
+	}
+	if err := ValidateOpenAIAuth(
+		cfg.OpenAI.Platform, cfg.OpenAI.Auth,
+	); err != nil {
+		return err
+	}
+	if err := ValidatePermissionLevel(
+		"permission.mcp", cfg.Permission.MCP,
+	); err != nil {
+		return err
+	}
+	if err := ValidatePermissionLevel(
+		"permission.task", cfg.Permission.Task,
+	); err != nil {
+		return err
+	}
+	if err := ValidateSudoAuthConfig(
+		cfg.Tools.Sudo.Auth,
+		cfg.Tools.Sudo.PasswordFile,
+		cfg.Tools.Sudo.Askpass,
+		cfg.Tools.Sudo.Enabled,
+	); err != nil {
+		return fmt.Errorf("tools.sudo: %w", err)
 	}
 
 	return validateProviderKey(cfg)

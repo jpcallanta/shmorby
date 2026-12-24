@@ -7,7 +7,7 @@ import (
 
 	"shmorby/internal/redact"
 	"shmorby/internal/session"
-	"shmorby/internal/xuuid"
+	"shmorby/internal/util"
 )
 
 // Formats a list of memory entries into a context string for the LLM.
@@ -191,7 +191,7 @@ func CaptureToolResult(
 
 	// Generate a UUID for the new entry; ignore error since
 	// crypto/rand never fails in practice.
-	id, _ := xuuid.New()
+	id, _ := util.NewUUID()
 
 	entry := MemoryEntry{
 		ID:        id,

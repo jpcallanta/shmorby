@@ -3,6 +3,9 @@ package tui
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -17,8 +20,6 @@ import (
 	"shmorby/internal/session"
 	"shmorby/internal/testutil"
 	"shmorby/internal/tools"
-	tuicompl "shmorby/internal/tui/completion"
-	"shmorby/internal/tui/navigation"
 )
 
 // Tests that View renders the bottom-anchored layout.
@@ -266,10 +267,12 @@ func TestModelView_OutputEntries(t *testing.T) {
 	}
 }
 
-// Tests that syncViewport word-wraps long text at viewport width for all entry kinds.
+// Tests that syncViewport word-wraps long text at viewport width for all
+// entry kinds.
 func TestSyncViewport_WrapsAllEntryKinds(t *testing.T) {
 	vpWidth := 30
-	longText := "this is a very long line that absolutely must wrap at word boundaries"
+	longText := "this is a very long line that absolutely must wrap " +
+		"at word boundaries"
 	for _, kind := range []string{"user", "agent", "tool", "error", "memory"} {
 		m := NewModel(Config{ThemeName: "minimal"})
 		m.width = vpWidth
@@ -287,7 +290,10 @@ func TestSyncViewport_WrapsAllEntryKinds(t *testing.T) {
 				!strings.Contains(line, "mode:") &&
 				!strings.Contains(line, "new content") {
 				if w := lipgloss.Width(line); w > vpWidth {
-					t.Errorf("[%s] line width %d exceeds viewport width %d: %q", kind, w, vpWidth, line)
+					t.Errorf(
+						"[%s] line width %d exceeds viewport width %d: %q",
+						kind, w, vpWidth, line,
+					)
 				}
 			}
 		}
@@ -305,7 +311,10 @@ func TestSyncViewport_PreservesEntryText(t *testing.T) {
 	m.syncViewport()
 
 	if m.output[0].text != original {
-		t.Errorf("syncViewport modified entry text: got %q, want %q", m.output[0].text, original)
+		t.Errorf(
+			"syncViewport modified entry text: got %q, want %q",
+			m.output[0].text, original,
+		)
 	}
 }
 
@@ -332,7 +341,8 @@ func TestSyncViewport_WrapsANSIText(t *testing.T) {
 	m.width = vpWidth
 	m.height = 24
 	m.viewport.SetWidth(vpWidth)
-	ansiText := "\x1b[32mgreen long text that should wrap at the viewport width properly\x1b[0m"
+	ansiText := "\x1b[32mgreen long text that should wrap at the " +
+		"viewport width properly\x1b[0m"
 	m.output = append(m.output, outputEntry{kind: "agent", text: ansiText})
 	m.syncViewport()
 
@@ -356,10 +366,19 @@ func TestSyncViewport_SelectionWithWrappedText(t *testing.T) {
 	m.height = 24
 	m.viewport.SetWidth(vpWidth)
 	m.output = append(m.output, outputEntry{kind: "user", text: "short"})
-	m.output = append(m.output, outputEntry{kind: "agent", text: "a long text that should wrap at the viewport width correctly"})
-	m.selectionMode = true
-	m.selectionStart = 0
-	m.selectionEnd = 1
+	m.output = append(m.output, outputEntry{
+		kind: "agent",
+		text: "a long text that should wrap at the viewport width correctly",
+	})
+	m.syncViewport()
+	m.viewport.MouseMsg(tea.MouseMsg{
+		Y: 0, Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+	m.viewport.MouseMsg(tea.MouseMsg{
+		Y: 1, Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionRelease,
+	})
 	m.syncViewport()
 
 	plain := StripANSI(m.View())
@@ -529,6 +548,199 @@ func TestModelUpdate_EscDismissesCompletion(t *testing.T) {
 	}
 }
 
+func activateTestOverlay(m *Model, o overlay) {
+	switch o {
+	case ovHalt:
+		m.haltPrompt = true
+	case ovHelp:
+		m.showHelp.Show()
+	case ovPermission:
+		m.permission = &PermissionPrompt{Command: "permission"}
+	case ovSecret:
+		m.secretPrompt = &SecretPrompt{Command: "secret"}
+	case ovPalette:
+		m.commandPalette.Toggle()
+	case ovSearch:
+		m.reverseSearch.Toggle()
+	case ovCompletion:
+		m.showCompletion = true
+		m.complMatches = []CompletionCommand{{Name: "/help"}}
+	}
+}
+
+// Tests that key routing follows the declared overlay order.
+func TestKeyOverlay_OrderIsExplicit(t *testing.T) {
+	tests := []struct {
+		name   string
+		active []overlay
+		want   overlay
+	}{
+		{"halt before help", []overlay{ovHelp, ovHalt}, ovHalt},
+		{"permission before secret", []overlay{ovSecret, ovPermission}, ovPermission},
+		{"secret before palette", []overlay{ovPalette, ovSecret}, ovSecret},
+		{"palette before search", []overlay{ovSearch, ovPalette}, ovPalette},
+		{"search before completion", []overlay{ovCompletion, ovSearch}, ovSearch},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewModel(Config{})
+			for _, o := range tc.active {
+				activateTestOverlay(&m, o)
+			}
+			got, ok := m.keyOverlay()
+			if !ok || got != tc.want {
+				t.Fatalf("want overlay %v, got %v (active=%v)",
+					tc.want, got, ok)
+			}
+		})
+	}
+}
+
+// Tests that no key overlay is returned for the default state or completion.
+func TestKeyOverlay_NoneWhenNoOverlay(t *testing.T) {
+	m := NewModel(Config{})
+	if _, ok := m.keyOverlay(); ok {
+		t.Fatal("unexpected key overlay in default state")
+	}
+
+	activateTestOverlay(&m, ovCompletion)
+	if _, ok := m.keyOverlay(); ok {
+		t.Fatal("completion should use the normal key switch")
+	}
+}
+
+// Tests that active overlay rendering follows the shared order.
+func TestView_OverlayCombinations(t *testing.T) {
+	tests := []struct {
+		name string
+		pair []overlay
+		want []overlay
+	}{
+		{"halt and permission", []overlay{ovPermission, ovHalt},
+			[]overlay{ovHalt, ovPermission}},
+		{"permission and secret", []overlay{ovSecret, ovPermission},
+			[]overlay{ovPermission, ovSecret}},
+		{"secret and palette", []overlay{ovPalette, ovSecret},
+			[]overlay{ovSecret, ovPalette}},
+		{"palette and search", []overlay{ovSearch, ovPalette},
+			[]overlay{ovPalette, ovSearch}},
+		{"search and completion", []overlay{ovCompletion, ovSearch},
+			[]overlay{ovSearch, ovCompletion}},
+	}
+
+	for _, tc := range tests {
+		for _, width := range []int{80, 40} {
+			t.Run(fmt.Sprintf("%s/width-%d", tc.name, width),
+				func(t *testing.T) {
+					m := NewModel(Config{})
+					m.width = width
+					m.height = 40
+					for _, o := range tc.pair {
+						activateTestOverlay(&m, o)
+					}
+					views := m.overlayViews()
+					if len(views) != len(tc.want) {
+						t.Fatalf("want %d overlay views, got %d",
+							len(tc.want), len(views))
+					}
+					view := m.View()
+					lastPosition := -1
+					for i, o := range tc.want {
+						overlayView := m.overlayView(o)
+						if views[i] != overlayView {
+							t.Errorf("want overlay view %q, got %q",
+								overlayView, views[i])
+						}
+						position := strings.Index(view, overlayView)
+						if position < 0 || position <= lastPosition {
+							t.Errorf("want position after %d, got %d for %v",
+								lastPosition, position, o)
+						}
+						lastPosition = position
+					}
+				})
+		}
+	}
+
+	m := NewModel(Config{})
+	m.width = 80
+	m.height = 24
+	m.showHelp.Show()
+	m.permission = &PermissionPrompt{Command: "hidden-permission"}
+	if view := m.View(); strings.Contains(view, "hidden-permission") {
+		t.Error("permission prompt should not stack over full-screen help")
+	}
+}
+
+// Tests that the view and viewport use the same rendered overlay rows.
+func TestOverlayHeight_MatchesRender(t *testing.T) {
+	combinations := [][]overlay{
+		{ovPalette},
+		{ovPermission, ovSecret},
+		{ovSearch, ovCompletion},
+		{ovHalt, ovPermission},
+	}
+	for i, active := range combinations {
+		t.Run(fmt.Sprintf("combination-%d", i), func(t *testing.T) {
+			m := NewModel(Config{})
+			m.width = 80
+			m.height = 50
+			for _, o := range active {
+				activateTestOverlay(&m, o)
+			}
+			view := m.View()
+			renderedHeight := strings.Count(view, "\n") + 1
+			if renderedHeight != m.height {
+				t.Errorf("want rendered height %d, got %d",
+					m.height, renderedHeight)
+			}
+			wantHeight := renderedHeight - m.fixedHeight() -
+				m.overlayHeight()
+			if wantHeight < 0 {
+				wantHeight = 0
+			}
+			m.ensureLayout()
+			if got := m.viewport.Height(); got != wantHeight {
+				t.Errorf("want viewport height %d, got %d",
+					wantHeight, got)
+			}
+		})
+	}
+}
+
+// Tests that Escape dismisses one active overlay at a time.
+func TestEsc_OverlayUnwindOrder(t *testing.T) {
+	m := NewModel(Config{})
+	m.haltPrompt = true
+	m.showHelp.Show()
+
+	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(Model)
+	if m.haltPrompt || !m.showHelp.Visible() {
+		t.Fatal("Escape should dismiss halt before help")
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(Model)
+	if m.showHelp.Visible() {
+		t.Fatal("second Escape should dismiss help")
+	}
+
+	m = NewModel(Config{})
+	activateTestOverlay(&m, ovCompletion)
+	activateTestOverlay(&m, ovPalette)
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(Model)
+	if m.commandPalette.Visible() || !m.showCompletion {
+		t.Fatal("Escape should dismiss palette before completion")
+	}
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(Model)
+	if m.showCompletion {
+		t.Fatal("second Escape should dismiss completion")
+	}
+}
+
 // Tests that toolStatusMsg sets currentTool.
 func TestModelUpdate_ToolStatus(t *testing.T) {
 	m := NewModel(Config{})
@@ -573,39 +785,35 @@ func TestModelView_SpinnerWhenRunning(t *testing.T) {
 	}
 }
 
-// Tests that selection mode can be toggled and textarea is
-// blurred/focused correctly.
-func TestModelUpdate_SelectionMode(t *testing.T) {
+// Tests that selection mode blurs input and Escape restores focus.
+func TestSelectionMode_BlurFocusOnExit(t *testing.T) {
 	m := NewModel(Config{})
-	if m.selectionMode {
-		t.Error("selection mode should start disabled")
+	if m.viewport.SelectionMode() {
+		t.Fatal("selection mode should start disabled")
 	}
 	if !m.textarea.Focused() {
-		t.Error("textarea should start focused")
+		t.Fatal("textarea should start focused")
 	}
 
-	// Directly toggle selection mode (simulates ctrl+shift+s behavior).
-	m.selectionMode = true
-	m.viewport.SetSelectionMode(true)
-	m.textarea.Blur()
-	if !m.selectionMode {
-		t.Error("selection mode should be enabled")
+	updated, _ := m.Update(tea.MouseMsg{
+		Y: 0, Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+	m = updated.(Model)
+	if !m.viewport.SelectionMode() {
+		t.Fatal("selection mode should be enabled after mouse press")
 	}
 	if m.textarea.Focused() {
-		t.Error("textarea should be blurred in selection mode")
+		t.Fatal("textarea should be blurred in selection mode")
 	}
 
-	// Exit selection mode (simulates esc behavior).
-	m.selectionMode = false
-	m.viewport.SetSelectionMode(false)
-	m.textarea.Focus()
-	m.selectionStart = 0
-	m.selectionEnd = 0
-	if m.selectionMode {
-		t.Error("selection mode should be disabled after exit")
+	updated, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(Model)
+	if m.viewport.SelectionMode() {
+		t.Error("selection mode should be disabled after Escape")
 	}
 	if !m.textarea.Focused() {
-		t.Error("textarea should be refocused after exiting selection mode")
+		t.Error("textarea should be focused after leaving selection mode")
 	}
 }
 
@@ -899,7 +1107,6 @@ func TestModelUpdate_EscDismissesSearch(t *testing.T) {
 	m := NewModel(Config{})
 	m.width = 80
 	m.reverseSearch.Toggle()
-	m.showReverseSearch = m.reverseSearch.Visible()
 
 	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	m = updated.(Model)
@@ -977,7 +1184,6 @@ func TestModelUpdate_ReverseSearchFilterRouting(t *testing.T) {
 	m.width = 80
 	m.inputHistory.Add("hello world")
 	m.reverseSearch.Toggle()
-	m.showReverseSearch = true
 
 	// Type 'h' to filter.
 	updated, _ := m.Update(tea.KeyMsg{
@@ -995,9 +1201,9 @@ func TestModelUpdate_ReverseSearchFilterRouting(t *testing.T) {
 func TestModelUpdate_AtReferenceTrigger(t *testing.T) {
 	m := NewModel(Config{})
 	m.width = 80
-	m.referenceEngine.AddSource(navigation.ReferenceSource{
+	m.referenceEngine.AddSource(ReferenceSource{
 		Alias: "web",
-		Items: []navigation.RefItem{
+		Items: []RefItem{
 			{Label: "server1", Value: "server1.example.com", Kind: "host"},
 		},
 	})
@@ -1554,34 +1760,44 @@ func (f *fakeProvider) ModelInfo(
 	return llm.ModelInfo{}, nil
 }
 
-// TestTUIModelCommand_NoArg verifies /model prints current.
+type capabilityProvider struct {
+	fakeProvider
+	info llm.ModelInfo
+	err  error
+}
+
+// Returns capability metadata for model-switch tests.
+func (p *capabilityProvider) ModelInfo(
+	_ context.Context, _ string,
+) (llm.ModelInfo, error) {
+	return p.info, p.err
+}
+
+// TestTUIModelCommand_NoArg opens the selector on the Model pane.
 func TestTUIModelCommand_NoArg(t *testing.T) {
-	m := NewModel(Config{
-		Model: "test-model",
-	})
+	m := NewModel(Config{Model: "test-model"})
 	m.width = 80
 	m.height = 24
 	m.model = "llama3"
 	m.provider = &fakeProvider{name: "openai"}
 
-	cmd, done, err := m.handleCommand("/model")
+	handled, done, err := m.handleCommand("/model")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !cmd {
-		t.Error("expected command handled")
+	if !handled || done {
+		t.Fatalf("want handled=true and done=false, got %v and %v",
+			handled, done)
 	}
-	if done {
-		t.Error("should not quit")
+	if !m.selectorVisible || m.selectorPane != selectorModel {
+		t.Fatal("model selector did not open on Model pane")
 	}
-	if len(m.output) == 0 {
-		t.Fatal("expected output entries")
+	if m.selectorPlatform != "openai" || m.selectorModel != "llama3" {
+		t.Errorf("want openai/llama3, got %s/%s",
+			m.selectorPlatform, m.selectorModel)
 	}
-	last := m.output[len(m.output)-1]
-	if !strings.Contains(last.text, "openai (llama3)") {
-		t.Errorf(
-			"want provider and model, got %q", last.text,
-		)
+	if len(m.output) != 0 {
+		t.Errorf("want no transcript output, got %d entries", len(m.output))
 	}
 }
 
@@ -1589,59 +1805,588 @@ func TestTUIModelCommand_NoArg(t *testing.T) {
 // /model can be tested without a live platform.
 type listerProvider struct {
 	fakeProvider
-	models []llm.ModelSummary
+	models    []llm.ModelSummary
+	calls     int
+	lastModel string
 }
 
 // Returns the canned model list.
 func (l *listerProvider) ListModels(
-	_ context.Context, _ string,
+	_ context.Context, model string,
 ) ([]llm.ModelSummary, error) {
+	l.calls++
+	l.lastModel = model
 	return l.models, nil
 }
 
-// TestTUIModelCommand_ListCap verifies a long catalog is capped and
-// the hidden remainder is reported on a trailing line.
-func TestTUIModelCommand_ListCap(t *testing.T) {
-	m := NewModel(Config{
-		Model: "test-model",
-	})
+// TestModelSelector_CatalogFetchIsAsyncAndUncapped verifies catalog
+// loading runs in a command and retains the complete model list.
+func TestModelSelector_CatalogFetchIsAsyncAndUncapped(t *testing.T) {
+	m := NewModel(Config{Model: "test-model"})
 	m.width = 80
 	m.height = 24
 	m.model = "llama3"
-
-	overflow := 10
-	models := make([]llm.ModelSummary, 0, maxListedModels+overflow)
-	for i := 0; i < maxListedModels+overflow; i++ {
-		models = append(models, llm.ModelSummary{
-			ID: fmt.Sprintf("model-%d", i),
-		})
+	models := make([]llm.ModelSummary, 60)
+	for i := range models {
+		models[i].ID = fmt.Sprintf("model-%d", i)
 	}
 	m.provider = &listerProvider{
 		fakeProvider: fakeProvider{name: "openai"},
 		models:       models,
 	}
 
-	cmd, done, err := m.handleCommand("/model")
+	handled, done, err := m.handleCommand("/model")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !cmd {
-		t.Error("expected command handled")
+	if !handled || done {
+		t.Fatalf("want handled=true and done=false, got %v and %v",
+			handled, done)
 	}
-	if done {
-		t.Error("should not quit")
+	if len(m.selectorModels) != 0 {
+		t.Fatal("catalog loaded synchronously")
+	}
+	msg := m.screenCmd().(modelCatalogMsg)
+	updated, _ := m.update(msg)
+	m = updated.(Model)
+	if len(m.selectorModels) != len(models) {
+		t.Errorf("want %d models, got %d", len(models),
+			len(m.selectorModels))
+	}
+	if len(m.output) != 0 {
+		t.Errorf("want no transcript output, got %d entries", len(m.output))
+	}
+}
+
+func TestModelSelector_ScheduleCatalog_DebouncesAndReusesProvider(
+	t *testing.T,
+) {
+	provider := &listerProvider{
+		fakeProvider: fakeProvider{name: "openai"},
+		models:       []llm.ModelSummary{{ID: "gpt-4o"}},
+	}
+	m := NewModel(Config{})
+	m.selectorVisible = true
+	m.selectorPlatform = "openai"
+	m.selectorModel = "current"
+	m.provider = provider
+
+	staleCommand := m.scheduleSelectorModels()
+	latestCommand := m.scheduleSelectorModels()
+	updated, cmd := m.update(staleCommand())
+	m = updated.(Model)
+	if cmd != nil || provider.calls != 0 {
+		t.Fatal("stale debounce started a catalog request")
+	}
+	updated, cmd = m.update(latestCommand())
+	m = updated.(Model)
+	if cmd == nil {
+		t.Fatal("latest debounce did not start a catalog request")
+	}
+	updated, _ = m.update(cmd())
+	m = updated.(Model)
+	if provider.calls != 1 || len(m.selectorModels) != 1 {
+		t.Errorf("want one request and one model, got %d and %d",
+			provider.calls, len(m.selectorModels))
+	}
+}
+
+func TestModelSelector_FilterActivePane(t *testing.T) {
+	m := NewModel(Config{})
+	m.selectorVisible = true
+	m.selectorPane = selectorModel
+	m.selectorModel = "current-model"
+	m.selectorModels = []llm.ModelSummary{
+		{ID: "current-model"}, {ID: "anthropic/claude-4"},
 	}
 
-	// Header line, the capped list, then the trailing count.
-	wantEntries := maxListedModels + 2
-	if len(m.output) != wantEntries {
-		t.Fatalf("want %d output entries, got %d",
-			wantEntries, len(m.output))
+	m.setSelectorFilter("claude")
+	if m.selectorModel != "anthropic/claude-4" {
+		t.Errorf("want filtered model selected, got %q", m.selectorModel)
 	}
-	last := m.output[len(m.output)-1]
-	wantLine := fmt.Sprintf("  … and %d more", overflow)
-	if last.text != wantLine {
-		t.Errorf("want %q, got %q", wantLine, last.text)
+	if got := m.filteredSelectorModels(); len(got) != 1 ||
+		got[0].ID != "anthropic/claude-4" {
+		t.Errorf("unexpected filtered models: %+v", got)
+	}
+}
+
+func TestModelSelector_ApplyWithNoActiveMatch_Blocked(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "ollama"
+	cfg.Model = "llama3"
+	var provider llm.Provider = &fakeProvider{name: "ollama"}
+	co := agent.NewConfigOverrider(&cfg, &provider, nil, nil)
+	m := NewModel(Config{ConfigOverrider: co})
+	m.provider = provider
+	m.selectorVisible = true
+	m.selectorPane = selectorModel
+	m.selectorPlatform = "ollama"
+	m.selectorModel = "llama3"
+	m.selectorModels = []llm.ModelSummary{{ID: "catalog-model"}}
+	m.setSelectorFilter("missing")
+
+	m.applyModelSelector()
+	if m.selectorError != "no selection in active pane" {
+		t.Errorf("want missing-selection error, got %q", m.selectorError)
+	}
+	if cfg.Model != "llama3" {
+		t.Errorf("model changed despite no match: %q", cfg.Model)
+	}
+}
+
+func TestModelSelector_PlatformChange_SelectsCatalogModel(t *testing.T) {
+	m := NewModel(Config{})
+	m.selectorVisible = true
+	m.selectorPlatform = "openrouter"
+	m.selectorPlatformChanged = true
+	m.selectorGeneration = 3
+	m.selectorModel = "ollama-only-model"
+	m.selectorLoading = true
+
+	updated, _ := m.update(modelCatalogMsg{
+		generation: 3, platform: "openrouter",
+		models: []llm.ModelSummary{
+			{ID: "openrouter/model-a"}, {ID: "openrouter/model-b"},
+		},
+	})
+	m = updated.(Model)
+	if m.selectorModel != "openrouter/model-a" {
+		t.Errorf("want catalog model selected, got %q", m.selectorModel)
+	}
+	if m.selectorPlatformChanged || m.selectorLoading {
+		t.Error("platform change remains pending after catalog result")
+	}
+}
+
+func TestModelSelector_PlatformChange_ApplyWaitsForCatalog(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "ollama"
+	cfg.Model = "llama3"
+	var provider llm.Provider = &fakeProvider{name: "ollama"}
+	co := agent.NewConfigOverrider(&cfg, &provider, nil, nil)
+	m := NewModel(Config{ConfigOverrider: co})
+	m.provider = provider
+	m.selectorVisible = true
+	m.selectorPlatform = "openrouter"
+	m.selectorPlatformChanged = true
+	m.selectorLoading = true
+	m.selectorModel = "llama3"
+
+	m.applyModelSelector()
+	if m.selectorError != "wait for models to load before applying" {
+		t.Errorf("want wait message, got %q", m.selectorError)
+	}
+	if cfg.Provider != "ollama" || cfg.Model != "llama3" {
+		t.Errorf("selection changed while catalog was pending: %+v", cfg)
+	}
+}
+
+func TestModelSelector_StaleModelsResult_Ignored(t *testing.T) {
+	m := NewModel(Config{})
+	m.selectorVisible = true
+	m.selectorPlatform = "openai"
+	m.selectorGeneration = 2
+	m.selectorModels = []llm.ModelSummary{{ID: "current"}}
+
+	updated, _ := m.update(modelCatalogMsg{
+		generation: 1, platform: "openai",
+		models: []llm.ModelSummary{{ID: "stale"}},
+	})
+	m = updated.(Model)
+	if got := m.selectorModels[0].ID; got != "current" {
+		t.Errorf("stale catalog replaced current result: %q", got)
+	}
+}
+
+func TestModelSelector_ApplyWhileRunning_Blocked(t *testing.T) {
+	m := NewModel(Config{})
+	m.selectorVisible = true
+	m.selectorPlatform = "ollama"
+	m.selectorModel = "llama3"
+	m.running = true
+
+	m.applyModelSelector()
+	if m.selectorError != "wait for the current turn to finish" {
+		t.Errorf("want apply blocked message, got %q", m.selectorError)
+	}
+	if !m.selectorVisible {
+		t.Error("selector closed while the turn was running")
+	}
+}
+
+func TestModelSelector_Esc_DoesNotApply(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "ollama"
+	cfg.Model = "llama3"
+	var provider llm.Provider = &fakeProvider{name: "ollama"}
+	co := agent.NewConfigOverrider(&cfg, &provider, nil, nil)
+	m := NewModel(Config{ConfigOverrider: co})
+	m.model = "llama3"
+	m.provider = provider
+	m.openModelSelector(selectorModel)
+
+	updated, _ := m.handleModelSelectorKey(tea.KeyMsg{Type: tea.KeyEsc})
+	m = updated.(Model)
+	if m.selectorVisible {
+		t.Error("selector still open after Escape")
+	}
+	if cfg.Model != "llama3" {
+		t.Errorf("Escape changed model to %q", cfg.Model)
+	}
+}
+
+func TestModelSelector_ApplyReasoning_PersistsPerModelEffort(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "openai"
+	cfg.Model = "gpt-6-luna"
+	cfg.OpenAI.APIKey = "test-key"
+	var provider llm.Provider = &fakeProvider{name: "openai"}
+	var writes []string
+	co := agent.NewConfigOverrider(
+		&cfg, &provider, nil, nil,
+		agent.WithConfigWriter(func(
+			path string, _ []byte, _ bool, _ string, _ bool,
+		) (string, error) {
+			writes = append(writes, path)
+			return "/tmp/config.yaml", nil
+		}),
+	)
+	m := NewModel(Config{ConfigOverrider: co})
+	m.provider = provider
+	m.selectorVisible = true
+	m.selectorPlatform = "openai"
+	m.selectorModel = "gpt-6-luna"
+	m.selectorPane = selectorReasoning
+	m.selectSelectorValue("high")
+
+	m.applyModelSelector()
+	if got := cfg.Models["gpt-6-luna"].ReasoningEffort; got != "high" {
+		t.Errorf("want high effort, got %q", got)
+	}
+	wantPath := `models["gpt-6-luna"].reasoning_effort`
+	if len(writes) != 1 || writes[0] != wantPath {
+		t.Errorf("want changed per-model reasoning path persisted, got %v", writes)
+	}
+}
+
+func TestModel_StatusLine_ShowsReasoningWhenSet(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "openai"
+	cfg.Model = "gpt-6-luna"
+	cfg.Models = map[string]config.ModelOverride{
+		"gpt-6-luna": {ReasoningEffort: "high"},
+	}
+	co := agent.NewConfigOverrider(&cfg, nil, nil, nil)
+	m := NewModel(Config{ConfigOverrider: co})
+	m.model = "gpt-6-luna"
+
+	if status := m.renderStatus(); !strings.Contains(status, "reasoning:") ||
+		!strings.Contains(status, "high") {
+		t.Errorf("reasoning missing from status line: %q", status)
+	}
+}
+
+func TestModelSelector_ApplySelection_UpdatesLiveValues(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "ollama"
+	cfg.Model = "llama3"
+	var provider llm.Provider = &fakeProvider{name: "ollama"}
+	writes := 0
+	co := agent.NewConfigOverrider(
+		&cfg, &provider, nil, nil,
+		agent.WithConfigWriter(func(
+			string, []byte, bool, string, bool,
+		) (string, error) {
+			writes++
+			return "/tmp/config.yaml", nil
+		}),
+	)
+	m := NewModel(Config{ConfigOverrider: co})
+	m.model = "llama3"
+	m.provider = provider
+	m.selectorVisible = true
+	m.selectorPlatform = "ollama"
+	m.selectorModel = "llama3.2"
+
+	m.applyModelSelector()
+	if cfg.Model != "llama3.2" || m.model != "llama3.2" {
+		t.Errorf("want model llama3.2, cfg=%q tui=%q", cfg.Model, m.model)
+	}
+	if m.selectorVisible {
+		t.Error("selector did not close after apply")
+	}
+	if writes != 1 {
+		t.Errorf("want one changed key persisted, got %d", writes)
+	}
+	if len(m.output) != 1 ||
+		!strings.Contains(m.output[0].text, "saved to /tmp/config.yaml") {
+		t.Errorf("unexpected apply output: %+v", m.output)
+	}
+}
+
+func TestModelSelector_OpenWhileRunning_CommandAllowed(t *testing.T) {
+	m := NewModel(Config{})
+	m.running = true
+	m.provider = &fakeProvider{name: "ollama"}
+	m.textarea.SetValue("/model")
+
+	updated, submit := m.handleNormalKey(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	if submit == nil {
+		t.Fatal("model command was not submitted while running")
+	}
+	updated, _ = m.update(submit())
+	m = updated.(Model)
+	if !m.selectorVisible || !m.running {
+		t.Errorf("want selector open and turn running, got %v and %v",
+			m.selectorVisible, m.running)
+	}
+}
+
+func TestModel_HandleNormalKey_CtrlO_OpensSelector(t *testing.T) {
+	m := NewModel(Config{})
+	m.provider = &fakeProvider{name: "ollama"}
+
+	updated, _ := m.handleNormalKey(tea.KeyMsg{Type: tea.KeyCtrlO})
+	m = updated.(Model)
+	if !m.selectorVisible || m.selectorPane != selectorModel {
+		t.Fatal("ctrl+o did not open the selector on Model pane")
+	}
+}
+
+func TestModel_OverlayKeyRouting_SelectorBeforeCompletion(t *testing.T) {
+	m := NewModel(Config{})
+	m.selectorVisible = true
+	m.showCompletion = true
+	m.complMatches = []CompletionCommand{{Name: "/model"}}
+
+	overlay, ok := m.keyOverlay()
+	if !ok || overlay != ovModelSelector {
+		t.Errorf("want selector overlay, got %v (active=%v)", overlay, ok)
+	}
+}
+
+func TestModelSelector_OpenAtPane_SelectsCurrentValues(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "openai"
+	cfg.Model = "gpt-6-luna"
+	cfg.OpenAI.APIKey = "test-key"
+	var provider llm.Provider = &fakeProvider{name: "openai"}
+	co := agent.NewConfigOverrider(&cfg, &provider, nil, nil)
+	m := NewModel(Config{ConfigOverrider: co})
+	m.model = cfg.Model
+	m.provider = provider
+
+	m.openModelSelector(selectorModel)
+	if m.selectorPlatform != "openai" || m.selectorModel != "gpt-6-luna" {
+		t.Errorf("want openai/gpt-6-luna, got %s/%s",
+			m.selectorPlatform, m.selectorModel)
+	}
+	if !containsString(m.filteredSelectorReasoning(), "default") {
+		t.Fatal("reasoning choices do not include default")
+	}
+}
+
+func TestModelSelector_ReasoningPaneHidden_WhenModelUnsupported(t *testing.T) {
+	m := NewModel(Config{})
+	m.selectorPlatform = "ollama"
+	m.selectorModel = "llama3"
+	view := m.renderModelSelector()
+	if strings.Contains(view, "Reasoning") {
+		t.Errorf("unsupported model rendered reasoning pane: %q", view)
+	}
+}
+
+func TestModelSelector_ReasoningPaneVisible_WhenModelSupported(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "openai"
+	cfg.Model = "gpt-6-luna"
+	var provider llm.Provider = &fakeProvider{name: "openai"}
+	co := agent.NewConfigOverrider(&cfg, &provider, nil, nil)
+	m := NewModel(Config{ConfigOverrider: co})
+	m.width = 100
+	m.height = 24
+	m.selectorPlatform = "openai"
+	m.selectorModel = "gpt-6-luna"
+	view := m.renderModelSelector()
+	if !strings.Contains(view, "Reasoning") {
+		t.Errorf("supported model hid reasoning pane: %q", view)
+	}
+	if !strings.Contains(view, "default") || !strings.Contains(view, "none") {
+		t.Errorf("reasoning choices missing default/none: %q", view)
+	}
+}
+
+func TestModelSelector_ModelChange_ResetsReasoningToTargetDefault(
+	t *testing.T,
+) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "openai"
+	cfg.Models = map[string]config.ModelOverride{
+		"gpt-6.2-sol": {ReasoningEffort: "high"},
+	}
+	var provider llm.Provider = &fakeProvider{name: "openai"}
+	co := agent.NewConfigOverrider(&cfg, &provider, nil, nil)
+	m := NewModel(Config{ConfigOverrider: co})
+	m.selectorPlatform = "openai"
+	m.selectorModel = "gpt-6-luna"
+	m.selectorReasoning = "low"
+	m.selectorPane = selectorModel
+	m.selectorModels = []llm.ModelSummary{{ID: "gpt-6.2-sol"}}
+
+	m.selectSelectorValue("gpt-6.2-sol")
+	if m.selectorReasoning != "high" {
+		t.Errorf("want target effort high, got %q", m.selectorReasoning)
+	}
+}
+
+func TestModelSelector_OpenCodeRouteSwitch_ChangesModelPrefix(t *testing.T) {
+	m := NewModel(Config{})
+	m.selectorPane = selectorPlatform
+	m.selectorPlatform = "opencode_zen"
+	m.selectorModel = "mimo-v2.5"
+
+	m.selectSelectorValue(llm.OpenCodeGoPlatform)
+	if m.selectorModel != "opencode-go/mimo-v2.5" {
+		t.Errorf("want Go model prefix, got %q", m.selectorModel)
+	}
+	m.selectSelectorValue("opencode_zen")
+	if m.selectorModel != "mimo-v2.5" {
+		t.Errorf("want Zen model ID, got %q", m.selectorModel)
+	}
+}
+
+func TestModelSelector_OpenAtPane_SelectsGoPlatform(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "opencode_zen"
+	cfg.Model = "opencode-go/mimo-v2.5"
+	cfg.OpencodeZen.APIKey = "test-key"
+	var provider llm.Provider = &fakeProvider{name: "opencode_zen"}
+	co := agent.NewConfigOverrider(&cfg, &provider, nil, nil)
+	m := NewModel(Config{ConfigOverrider: co})
+	m.model = cfg.Model
+	m.provider = provider
+
+	m.openModelSelector(selectorPlatform)
+	if !containsString(m.selectorPlatforms(), llm.OpenCodeGoPlatform) {
+		t.Fatal("Go route is missing from platform choices")
+	}
+	if m.selectorPlatform != llm.OpenCodeGoPlatform {
+		t.Errorf("want Go route platform, got %q", m.selectorPlatform)
+	}
+}
+
+func TestTUIPlatformCommand_OpenCodeGoRoute(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "opencode_zen"
+	cfg.Model = "mimo-v2.5"
+	cfg.OpencodeZen.APIKey = "test-key"
+	var provider llm.Provider = &fakeProvider{name: "opencode_zen"}
+	co := agent.NewConfigOverrider(&cfg, &provider, nil, nil)
+	m := NewModel(Config{ConfigOverrider: co})
+	m.model = cfg.Model
+	m.provider = provider
+
+	handled, done, err := m.handleCommand("/platform opencode-go")
+	if err != nil {
+		t.Fatalf("handleCommand: %v", err)
+	}
+	if !handled || done {
+		t.Fatalf("want command handled without quitting, got %v and %v",
+			handled, done)
+	}
+	if cfg.Provider != "opencode_zen" ||
+		cfg.Model != "opencode-go/mimo-v2.5" || m.model != cfg.Model {
+		t.Errorf("want matching Go route state, cfg=%s/%s tui=%s",
+			cfg.Provider, cfg.Model, m.model)
+	}
+	if _, _, err := m.handleCommand("/platform opencode-go"); err != nil {
+		t.Fatalf("repeat platform command: %v", err)
+	}
+	if len(m.output) == 0 || !strings.Contains(
+		m.output[len(m.output)-1].text, "already selected",
+	) {
+		t.Errorf("want already-selected confirmation, got %+v", m.output)
+	}
+}
+
+func TestModelSelector_OpenCodeGo_LoadsGoCatalog(t *testing.T) {
+	provider := &listerProvider{
+		fakeProvider: fakeProvider{name: "opencode_zen"},
+		models: []llm.ModelSummary{{
+			ID: "opencode-go/mimo-v2.5",
+		}},
+	}
+	m := NewModel(Config{})
+	m.selectorVisible = true
+	m.selectorPlatform = llm.OpenCodeGoPlatform
+	m.selectorModel = "claude-sonnet-4"
+	m.provider = provider
+	cmd := m.reloadSelectorModels()
+	updated, _ := m.update(cmd())
+	m = updated.(Model)
+
+	if provider.lastModel != "opencode-go/claude-sonnet-4" {
+		t.Errorf("want Go route catalog, got %q", provider.lastModel)
+	}
+	if len(m.selectorModels) != 1 ||
+		m.selectorModels[0].ID != "opencode-go/mimo-v2.5" {
+		t.Errorf("Go catalog prefix was lost: %+v", m.selectorModels)
+	}
+}
+
+func TestModelSelector_OpenCodeGo_AppliesProviderAndRoute(t *testing.T) {
+	for _, model := range []string{
+		"mimo-v2.5", "opencode-go/mimo-v2.5",
+	} {
+		t.Run(model, func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.Provider = "opencode_zen"
+			cfg.Model = "claude-sonnet-4"
+			cfg.OpencodeZen.APIKey = "test-key"
+			var provider llm.Provider = &fakeProvider{name: "opencode_zen"}
+			co := agent.NewConfigOverrider(&cfg, &provider, nil, nil)
+			m := NewModel(Config{ConfigOverrider: co})
+			m.provider = provider
+			m.selectorVisible = true
+			m.selectorPlatform = llm.OpenCodeGoPlatform
+			m.selectorModel = model
+
+			m.applyModelSelector()
+			if cfg.Provider != "opencode_zen" ||
+				cfg.Model != "opencode-go/mimo-v2.5" {
+				t.Errorf("want Go route in config, got %s/%s",
+					cfg.Provider, cfg.Model)
+			}
+			if m.model != cfg.Model {
+				t.Errorf("want live model %q, got %q", cfg.Model, m.model)
+			}
+		})
+	}
+}
+
+func TestModelSelector_GoModelLabel_PreservesRoutePrefix(t *testing.T) {
+	m := NewModel(Config{})
+	m.selectorPlatform = "opencode_zen"
+	m.selectorModel = "opencode-go/mimo-v2.5"
+	m.selectorModels = []llm.ModelSummary{{
+		ID: "opencode-go/mimo-v2.5",
+	}}
+
+	labels := m.selectorModelLabels()
+	if len(labels) != 1 || labels[0] != "opencode-go/mimo-v2.5" {
+		t.Errorf("want Go route prefix in picker, got %v", labels)
+	}
+}
+
+func TestModelSelector_PinnedCurrentModel_WhenMissingFromCatalog(t *testing.T) {
+	m := NewModel(Config{})
+	m.selectorModel = "not-listed"
+	m.selectorModels = []llm.ModelSummary{{ID: "catalog-model"}}
+
+	models := m.filteredSelectorModels()
+	if len(models) != 2 || models[0].ID != "not-listed" {
+		t.Errorf("current model was not pinned: %+v", models)
 	}
 }
 
@@ -1687,7 +2432,43 @@ func TestTUIModelCommand_Switch(t *testing.T) {
 	}
 }
 
-// TestTUIModelCommand_NilConfigOverrider verifies error when nil.
+// Checks that /model reports models without tool support.
+func TestTUIModelCommand_ResponsesOnlyWarning(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "openai"
+	cfg.Model = "gpt-4o"
+	cfg.OpenAI.APIKey = "test-key"
+	co := agent.NewConfigOverrider(&cfg, nil, nil, nil)
+	provider := &capabilityProvider{
+		fakeProvider: fakeProvider{name: "openai"},
+		info: llm.ModelInfo{
+			SupportsTools: false,
+			ToolCalling:   "Responses only; set openai.api to auto or responses",
+		},
+		err: fmt.Errorf("using model info fallback"),
+	}
+	m := NewModel(Config{ConfigOverrider: co})
+	m.model = "gpt-4o"
+	m.provider = provider
+
+	m.handleCommand("/model gpt-6-astra")
+	if m.screenCmd != nil {
+		updated, _ := m.update(m.screenCmd())
+		m = updated.(Model)
+	}
+	if len(m.output) == 0 {
+		t.Fatal("expected output after model switch")
+	}
+	if !strings.Contains(m.output[len(m.output)-1].text, "Warning:") {
+		t.Errorf("want tool-calling warning, got %q",
+			m.output[len(m.output)-1].text)
+	}
+	if m.modelInfo.ToolCalling != provider.info.ToolCalling {
+		t.Errorf("model info not updated: %+v", m.modelInfo)
+	}
+}
+
+// Reports an error when the config overrider is unavailable.
 func TestTUIModelCommand_NilConfigOverrider(t *testing.T) {
 	m := NewModel(Config{
 		Model: "llama3",
@@ -1718,33 +2499,29 @@ func TestTUIModelCommand_NilConfigOverrider(t *testing.T) {
 	}
 }
 
-// TestTUI_PlatformCommand_NoArg verifies /platform prints current.
+// TestTUI_PlatformCommand_NoArg opens the selector on the Platform pane.
 func TestTUI_PlatformCommand_NoArg(t *testing.T) {
-	m := NewModel(Config{
-		Model: "test-model",
-	})
+	m := NewModel(Config{Model: "test-model"})
 	m.width = 80
 	m.height = 24
 	m.provider = &fakeProvider{name: "openai"}
 
-	cmd, done, err := m.handleCommand("/platform")
+	handled, done, err := m.handleCommand("/platform")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !cmd {
-		t.Error("expected command handled")
+	if !handled || done {
+		t.Fatalf("want handled=true and done=false, got %v and %v",
+			handled, done)
 	}
-	if done {
-		t.Error("should not quit")
+	if !m.selectorVisible || m.selectorPane != selectorPlatform {
+		t.Fatal("model selector did not open on Platform pane")
 	}
-	if len(m.output) == 0 {
-		t.Fatal("expected output entries")
+	if m.selectorPlatform != "openai" {
+		t.Errorf("want openai, got %q", m.selectorPlatform)
 	}
-	last := m.output[len(m.output)-1]
-	if !strings.Contains(last.text, "openai") {
-		t.Errorf(
-			"want provider name, got %q", last.text,
-		)
+	if len(m.output) != 0 {
+		t.Errorf("want no transcript output, got %d entries", len(m.output))
 	}
 }
 
@@ -1788,6 +2565,47 @@ func TestTUI_PlatformCommand_Switch(t *testing.T) {
 		t.Errorf(
 			"want confirmation, got %q", last.text,
 		)
+	}
+}
+
+// Checks that /platform reports models requiring the Responses API.
+func TestTUIPlatformCommand_ResponsesOnlyWarning(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/models/gpt-6-astra" {
+				t.Errorf("unexpected model-info path %q", r.URL.Path)
+			}
+			_, _ = fmt.Fprint(w, `{"data":{}}`)
+		},
+	))
+	defer srv.Close()
+	cfg := config.Config{
+		Provider: "ollama",
+		Model:    "gpt-6-astra",
+	}
+	cfg.OpenAI.API = "chat"
+	cfg.OpenAI.APIKey = "test-key"
+	cfg.OpenAI.BaseURL = srv.URL
+	var provider llm.Provider = &fakeProvider{name: "ollama"}
+	co := agent.NewConfigOverrider(&cfg, &provider, nil, nil)
+	m := NewModel(Config{ConfigOverrider: co})
+	m.model = "gpt-6-astra"
+	m.provider = provider
+
+	m.handleCommand("/platform openai")
+	if m.screenCmd != nil {
+		updated, _ := m.update(m.screenCmd())
+		m = updated.(Model)
+	}
+	if len(m.output) == 0 {
+		t.Fatal("expected output after provider switch")
+	}
+	if !strings.Contains(m.output[len(m.output)-1].text, "Warning:") {
+		t.Errorf("want tool-calling warning, got %q",
+			m.output[len(m.output)-1].text)
+	}
+	if !strings.Contains(m.modelInfo.ToolCalling, "Responses only") {
+		t.Errorf("model info = %+v, want Responses-only mode", m.modelInfo)
 	}
 }
 
@@ -1963,7 +2781,7 @@ func TestModel_AttachImage(t *testing.T) {
 
 // Tests that esc clears pending attachments when the input is empty,
 // and that text in the input keeps the attachment.
-func TestModel_EscClearsPendingImages(t *testing.T) {
+func TestEsc_PendingImageClearedOnlyWhenInputEmpty(t *testing.T) {
 	m := NewModel(Config{Mode: "operate", Model: "gpt-5.6-sol"})
 	m.width = 80
 	m.height = 24
@@ -2118,7 +2936,7 @@ func TestModelUpdate_SelectionMode_VimNavigation(t *testing.T) {
 		})
 	}
 	m.syncViewport()
-	m.selectionMode = true
+	m.viewport.SetSelectionMode(true)
 
 	// Navigate to top with 'g'.
 	updated, _ := m.Update(tea.KeyMsg{Runes: []rune{'g'}, Type: tea.KeyRunes})
@@ -2273,7 +3091,7 @@ func TestModelView_OverlayVerticalClamping(t *testing.T) {
 
 			// Test Completion popup clamping.
 			m.showCompletion = true
-			m.complMatches = []tuicompl.Command{
+			m.complMatches = []CompletionCommand{
 				{Name: "/help"}, {Name: "/set"}, {Name: "/tools"},
 				{Name: "/theme"}, {Name: "/model"}, {Name: "/clear"},
 				{Name: "/context"}, {Name: "/quit"},
@@ -2296,7 +3114,6 @@ func TestModelView_OverlayVerticalClamping(t *testing.T) {
 				m.inputHistory.Add(fmt.Sprintf("cmd %d", i))
 			}
 			m.reverseSearch.Toggle()
-			m.showReverseSearch = true
 			m.reverseSearch.SetQuery("cmd")
 			viewRev := m.View()
 			linesRev := strings.Count(viewRev, "\n") + 1
@@ -2309,7 +3126,6 @@ func TestModelView_OverlayVerticalClamping(t *testing.T) {
 					tc.name, h, wantMaxRev, linesRev)
 			}
 			m.reverseSearch.Dismiss()
-			m.showReverseSearch = false
 		}
 	}
 }
@@ -2383,5 +3199,534 @@ func TestTUIModelExecutionsCommand_ShowsDBRows(t *testing.T) {
 	if !strings.Contains(last, "exec-tui") ||
 		!strings.Contains(last, "running") {
 		t.Errorf("output = %q, want execution row", last)
+	}
+}
+
+// Verifies appending an entry re-renders only that entry.
+func TestSyncViewport_CacheReusedOnAppend(t *testing.T) {
+	m := NewModel(Config{ThemeName: "minimal"})
+	m.width = 80
+	m.height = 24
+	m.viewport.SetWidth(80)
+	for i := 0; i < 100; i++ {
+		m.output = append(m.output, outputEntry{
+			kind: "agent",
+			text: fmt.Sprintf("message %d", i),
+		})
+	}
+	m.syncViewport()
+	if m.rendersThisFrame != 100 {
+		t.Fatalf("want 100 initial renders, got %d", m.rendersThisFrame)
+	}
+
+	m.output = append(m.output, outputEntry{kind: "agent", text: "tail"})
+	m.syncViewport()
+	if m.rendersThisFrame != 1 {
+		t.Errorf("want 1 render on append, got %d", m.rendersThisFrame)
+	}
+}
+
+// Verifies a width change invalidates every cached render.
+func TestSyncViewport_InvalidatesOnWidthChange(t *testing.T) {
+	m := NewModel(Config{ThemeName: "minimal"})
+	m.width = 80
+	m.height = 24
+	m.viewport.SetWidth(80)
+	for i := 0; i < 5; i++ {
+		m.output = append(m.output, outputEntry{
+			kind: "agent",
+			text: fmt.Sprintf("message %d", i),
+		})
+	}
+	m.syncViewport()
+	wide := m.viewport.View()
+
+	m.viewport.SetWidth(40)
+	m.syncViewport()
+	if m.rendersThisFrame != len(m.output) {
+		t.Errorf("want %d renders after width change, got %d",
+			len(m.output), m.rendersThisFrame)
+	}
+	if m.viewport.View() == wide {
+		t.Error("want viewport content to reflow after width change")
+	}
+}
+
+// Verifies dragging over multi-line entries selects the touched entries.
+func TestMouseMsg_DragResolvesToEntries_MultiLineEntries(t *testing.T) {
+	m := NewModel(Config{ThemeName: "minimal"})
+	m.width = 40
+	m.height = 40
+	m.viewport.SetWidth(40)
+	m.output = append(m.output,
+		outputEntry{kind: "agent", text: "short"},
+		outputEntry{
+			kind: "agent",
+			text: "a long entry that wraps across several lines at this width",
+		},
+		outputEntry{kind: "agent", text: "tail"},
+	)
+	m.syncViewport()
+	spans := m.viewport.spans
+	if len(spans) != 3 {
+		t.Fatalf("want 3 spans, got %d", len(spans))
+	}
+	if spans[1].EndLine == spans[1].StartLine {
+		t.Fatal("fixture should wrap the middle entry onto multiple lines")
+	}
+
+	m.viewport.MouseMsg(tea.MouseMsg{
+		Y:      spans[0].StartLine,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+	m.viewport.MouseMsg(tea.MouseMsg{
+		Y:      spans[1].EndLine,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionRelease,
+	})
+
+	start, end := m.viewport.SelectionStart(), m.viewport.SelectionEnd()
+	if start != 0 || end != 2 {
+		t.Errorf("want [0,2), got [%d,%d)", start, end)
+	}
+}
+
+// Verifies a bottom-up drag resolves to the same entry range as top-down.
+func TestMouseMsg_DragResolvesToEntries_ReverseOrder(t *testing.T) {
+	m := NewModel(Config{ThemeName: "minimal"})
+	m.width = 40
+	m.height = 40
+	m.viewport.SetWidth(40)
+	m.output = append(m.output,
+		outputEntry{kind: "agent", text: "short"},
+		outputEntry{
+			kind: "agent",
+			text: "a long entry that wraps across several lines at this width",
+		},
+		outputEntry{kind: "agent", text: "tail"},
+	)
+	m.syncViewport()
+	spans := m.viewport.spans
+
+	m.viewport.MouseMsg(tea.MouseMsg{
+		Y:      spans[1].EndLine,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+	m.viewport.MouseMsg(tea.MouseMsg{
+		Y:      spans[0].StartLine,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionRelease,
+	})
+
+	start, end := m.viewport.SelectionStart(), m.viewport.SelectionEnd()
+	if start != 0 || end != 2 {
+		t.Errorf("want [0,2), got [%d,%d)", start, end)
+	}
+}
+
+// Verifies the ctrl+c range covers every entry touched by the drag.
+func TestMouseMsg_DragResolvesToEntries_CopyCoverage(t *testing.T) {
+	m := NewModel(Config{ThemeName: "minimal"})
+	m.width = 40
+	m.height = 40
+	m.viewport.SetWidth(40)
+	m.output = append(m.output,
+		outputEntry{kind: "agent", text: "first"},
+		outputEntry{
+			kind: "agent",
+			text: "a long entry that wraps across several lines at this width",
+		},
+		outputEntry{kind: "agent", text: "third"},
+	)
+	m.syncViewport()
+	spans := m.viewport.spans
+
+	m.viewport.MouseMsg(tea.MouseMsg{
+		Y:      spans[0].StartLine,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+	m.viewport.MouseMsg(tea.MouseMsg{
+		Y:      spans[1].EndLine,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionRelease,
+	})
+
+	start, end := m.viewport.SelectionStart(), m.viewport.SelectionEnd()
+	if start != 0 || end != 2 {
+		t.Fatalf("want [0,2), got [%d,%d)", start, end)
+	}
+	joined := strings.Join(outputTexts(m.output)[start:end], "\n")
+	for _, want := range []string{"first", "long entry", "wraps"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("copied text missing %q: %q", want, joined)
+		}
+	}
+	if strings.Contains(joined, "third") {
+		t.Errorf("copied text includes untouched entry: %q", joined)
+	}
+}
+
+// Verifies a drag on empty output selects nothing and does not panic.
+func TestMouseMsg_DragResolvesToEntries_EmptyOutput(t *testing.T) {
+	m := NewModel(Config{ThemeName: "minimal"})
+	m.width = 40
+	m.height = 24
+	m.syncViewport()
+
+	m.viewport.MouseMsg(tea.MouseMsg{
+		Y:      0,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+	m.viewport.MouseMsg(tea.MouseMsg{
+		Y:      5,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionRelease,
+	})
+
+	if start, end := m.viewport.SelectionStart(),
+		m.viewport.SelectionEnd(); start != 0 || end != 0 {
+		t.Errorf("want empty selection, got [%d,%d)", start, end)
+	}
+}
+
+// Verifies invalidating then rendering an empty transcript clears stale
+// viewport content instead of keeping the previous render.
+func TestSyncViewport_InvalidateThenEmpty_ClearsContent(t *testing.T) {
+	m := NewModel(Config{ThemeName: "minimal"})
+	m.width = 80
+	m.height = 24
+	m.viewport.SetWidth(80)
+	m.output = append(m.output, outputEntry{kind: "agent", text: "hello"})
+	m.syncViewport()
+	if !strings.Contains(StripANSI(m.viewport.View()), "hello") {
+		t.Fatal("want initial content in viewport")
+	}
+
+	m.output = m.output[:0]
+	m.invalidateRenderCache()
+	m.syncViewport()
+
+	if got := StripANSI(m.viewport.View()); strings.Contains(got, "hello") {
+		t.Errorf("want stale content cleared, got %q", got)
+	}
+}
+
+// printLineBody extracts the payload of a Bubble Tea println command.
+func printLineBody(msg tea.Msg) (string, bool) {
+	v := reflect.ValueOf(msg)
+	if v.Kind() != reflect.Struct {
+		return "", false
+	}
+	f := v.FieldByName("messageBody")
+	if !f.IsValid() || f.Kind() != reflect.String {
+		return "", false
+	}
+
+	return f.String(), true
+}
+
+// Verifies entries above the viewport window are printed once to the
+// terminal's scrollback and dropped from the live frame.
+func TestCommitFinished_PrintsEntriesAboveViewport(t *testing.T) {
+	m := NewModel(Config{ThemeName: "minimal", FollowMode: true})
+	m.width = 40
+	m.height = 12
+	m.viewport.SetWidth(40)
+	for i := 0; i < 30; i++ {
+		m.output = append(m.output, outputEntry{
+			kind: "agent",
+			text: fmt.Sprintf("msg %d", i),
+		})
+	}
+	m.syncViewport()
+
+	cmd := m.commitFinished()
+	if cmd == nil {
+		t.Fatal("want a print command for scrolled-out entries")
+	}
+	body, ok := printLineBody(cmd())
+	if !ok {
+		t.Fatalf("want a println message, got %T", cmd())
+	}
+	if !strings.Contains(body, "msg 0") {
+		t.Errorf("want first entry printed, got %q", body)
+	}
+	if !m.output[0].printed {
+		t.Error("want first entry marked printed")
+	}
+	if m.output[len(m.output)-1].printed {
+		t.Error("want newest entry still framed")
+	}
+	if got := StripANSI(m.viewport.View()); strings.Contains(got, "msg 0") {
+		t.Error("want printed entry removed from the frame")
+	}
+}
+
+// Verifies the live frame keeps filling the viewport after a commit.
+func TestCommitFinished_FrameStillFilled(t *testing.T) {
+	m := NewModel(Config{ThemeName: "minimal", FollowMode: true})
+	m.width = 40
+	m.height = 12
+	m.viewport.SetWidth(40)
+	for i := 0; i < 30; i++ {
+		m.output = append(m.output, outputEntry{
+			kind: "agent",
+			text: fmt.Sprintf("msg %d", i),
+		})
+	}
+	m.syncViewport()
+	m.commitFinished()
+
+	lines := strings.Count(m.View(), "\n") + 1
+	if lines != m.height {
+		t.Errorf("want frame height %d, got %d", m.height, lines)
+	}
+	if len(m.viewport.spans) == 0 {
+		t.Fatal("want remaining entries framed")
+	}
+	if got := m.vpLines; got < m.viewport.Height() {
+		t.Errorf("want content to fill viewport %d, got %d",
+			m.viewport.Height(), got)
+	}
+}
+
+// Verifies the alternate screen never commits: it has no scrollback.
+func TestCommitFinished_NoopInFullscreen(t *testing.T) {
+	m := NewModel(Config{Fullscreen: true, ThemeName: "minimal", FollowMode: true})
+	m.width = 40
+	m.height = 12
+	m.viewport.SetWidth(40)
+	for i := 0; i < 30; i++ {
+		m.output = append(m.output, outputEntry{
+			kind: "agent",
+			text: fmt.Sprintf("msg %d", i),
+		})
+	}
+	m.syncViewport()
+
+	if cmd := m.commitFinished(); cmd != nil {
+		t.Error("want no commit while the alternate screen is active")
+	}
+	if m.output[0].printed {
+		t.Error("want entries kept in the frame in fullscreen")
+	}
+}
+
+// Verifies a paused viewport (user scrolled up) holds commits back.
+func TestCommitFinished_NoopWhenFollowPaused(t *testing.T) {
+	m := NewModel(Config{ThemeName: "minimal", FollowMode: true})
+	m.width = 40
+	m.height = 12
+	m.viewport.SetWidth(40)
+	for i := 0; i < 30; i++ {
+		m.output = append(m.output, outputEntry{
+			kind: "agent",
+			text: fmt.Sprintf("msg %d", i),
+		})
+	}
+	m.syncViewport()
+	m.viewport.ScrollUp(1)
+
+	if cmd := m.commitFinished(); cmd != nil {
+		t.Error("want no commit while the user is scrolled up")
+	}
+}
+
+// Verifies /tui really switches screens instead of flipping a flag.
+func TestModelCommand_TUI_SwitchesScreens(t *testing.T) {
+	m := NewModel(Config{})
+	m.width = 80
+	m.height = 24
+	m.textarea.SetValue("/tui")
+
+	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	updated, cmd = m.Update(cmd())
+	m = updated.(Model)
+	if !m.fullscreen {
+		t.Fatal("want fullscreen enabled after /tui")
+	}
+	if cmd == nil {
+		t.Fatal("want an alt-screen command")
+	}
+	msgType := fmt.Sprintf("%T", cmd())
+	if !strings.Contains(msgType, "enterAltScreenMsg") {
+		t.Errorf("want enterAltScreenMsg, got %s", msgType)
+	}
+
+	m.textarea.SetValue("/tui")
+	updated, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	updated, cmd = m.Update(cmd())
+	m = updated.(Model)
+
+	if m.fullscreen {
+		t.Fatal("want fullscreen disabled after second /tui")
+	}
+	if !m.holdCommit {
+		t.Error("want commits held until the alt screen is gone")
+	}
+	msgType = fmt.Sprintf("%T", cmd())
+	if !strings.Contains(msgType, "sequenceMsg") {
+		t.Errorf("want exit sequence, got %s", msgType)
+	}
+
+	updated, _ = m.Update(screenSettledMsg{})
+	m = updated.(Model)
+	if m.holdCommit {
+		t.Error("want commits resumed once the alt screen is gone")
+	}
+}
+
+// Verifies the help screen documents scrollback behaviour per mode.
+func TestHelpContent_DocumentsScrollback(t *testing.T) {
+	var text strings.Builder
+	for _, section := range helpContent("operate", nil) {
+		text.WriteString(section.title)
+		text.WriteString("\n")
+		text.WriteString(strings.Join(section.lines, "\n"))
+		text.WriteString("\n")
+	}
+	got := text.String()
+	for _, want := range []string{"SCROLLBACK", "terminal's own scrollback",
+		"unreachable", "/tui"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("want %q in help content", want)
+		}
+	}
+}
+
+// Verifies a collapsed viewport never flushes the whole transcript: the
+// frame is not screen-tall in that state, so the scroll math is void.
+func TestCommitFinished_NoopWhenViewportCollapsed(t *testing.T) {
+	for _, height := range []int{0, 4} {
+		t.Run(fmt.Sprintf("height-%d", height), func(t *testing.T) {
+			m := NewModel(Config{ThemeName: "minimal", FollowMode: true})
+			m.width = 40
+			m.height = height
+			m.viewport.SetWidth(40)
+			for i := 0; i < 30; i++ {
+				m.output = append(m.output, outputEntry{
+					kind: "agent",
+					text: fmt.Sprintf("msg %d", i),
+				})
+			}
+			m.syncViewport()
+
+			if cmd := m.commitFinished(); cmd != nil {
+				t.Error("want no commit with a collapsed viewport")
+			}
+			for i, entry := range m.output {
+				if entry.printed {
+					t.Fatalf("want entry %d framed, got printed", i)
+				}
+			}
+		})
+	}
+}
+
+// Verifies no commit happens while an overlay shrinks the frame.
+func TestCommitFinished_NoopWhileOverlayOpen(t *testing.T) {
+	m := NewModel(Config{ThemeName: "minimal", FollowMode: true})
+	m.width = 40
+	m.height = 12
+	m.viewport.SetWidth(40)
+	for i := 0; i < 30; i++ {
+		m.output = append(m.output, outputEntry{
+			kind: "agent",
+			text: fmt.Sprintf("msg %d", i),
+		})
+	}
+	activateTestOverlay(&m, ovPalette)
+	m.syncViewport()
+
+	if cmd := m.commitFinished(); cmd != nil {
+		t.Error("want no commit while an overlay is open")
+	}
+
+	m.commandPalette.Dismiss()
+	if cmd := m.commitFinished(); cmd == nil {
+		t.Error("want commits to resume once the overlay closes")
+	}
+}
+
+// Verifies no commit happens while the help screen replaces the frame.
+func TestCommitFinished_NoopWhileHelpOpen(t *testing.T) {
+	m := NewModel(Config{ThemeName: "minimal", FollowMode: true})
+	m.width = 40
+	m.height = 12
+	m.viewport.SetWidth(40)
+	for i := 0; i < 30; i++ {
+		m.output = append(m.output, outputEntry{
+			kind: "agent",
+			text: fmt.Sprintf("msg %d", i),
+		})
+	}
+	m.showHelp.Show()
+	m.syncViewport()
+
+	if cmd := m.commitFinished(); cmd != nil {
+		t.Error("want no commit while help replaces the frame")
+	}
+}
+
+// Verifies a cache entry left over from selection styling is re-rendered
+// plain instead of being committed to the permanent scrollback.
+func TestCommitFinished_StripsStaleSelection(t *testing.T) {
+	m := NewModel(Config{ThemeName: "minimal", FollowMode: true})
+	m.width = 40
+	m.height = 12
+	m.viewport.SetWidth(40)
+	for i := 0; i < 30; i++ {
+		m.output = append(m.output, outputEntry{
+			kind: "agent",
+			text: fmt.Sprintf("msg %d", i),
+		})
+	}
+	m.syncViewport()
+
+	// Selection exit does not re-sync, so a highlighted render can still
+	// be cached when the entry scrolls out.
+	m.rendered[0] = renderedEntry{text: "SELECTED-MARKER", width: 40, sel: true}
+	cmd := m.commitFinished()
+	if cmd == nil {
+		t.Fatal("want a print command")
+	}
+	body, ok := printLineBody(cmd())
+	if !ok {
+		t.Fatal("want a println message")
+	}
+	if strings.Contains(body, "SELECTED-MARKER") {
+		t.Error("want stale selection render replaced, got cached text")
+	}
+	if !strings.Contains(StripANSI(body), "msg 0") {
+		t.Errorf("want plain entry printed, got %q", StripANSI(body))
+	}
+}
+
+// Verifies the inner dispatch helper leaves commits to the outer pass.
+func TestUpdateModel_DoesNotCommit(t *testing.T) {
+	m := NewModel(Config{ThemeName: "minimal", FollowMode: true})
+	m.width = 40
+	m.height = 12
+	m.viewport.SetWidth(40)
+	for i := 0; i < 30; i++ {
+		m.output = append(m.output, outputEntry{
+			kind: "agent",
+			text: fmt.Sprintf("msg %d", i),
+		})
+	}
+	m.syncViewport()
+
+	next, cmd := updateModel(m, spinnerStopMsg{})
+	if cmd != nil {
+		t.Error("want no commit from the inner dispatch")
+	}
+	if next.output[0].printed {
+		t.Error("want nothing printed by the inner dispatch")
 	}
 }

@@ -3,7 +3,6 @@ package llm
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"time"
 
 	"shmorby/internal/config"
@@ -11,28 +10,51 @@ import (
 
 // openRouterProvider sends requests to the OpenRouter API.
 type openRouterProvider struct {
-	baseURL string
-	apiKey  string
-	model   string
-	client  *http.Client
-	cfg     config.Config
+	model  string
+	client *openAIClient
+	cfg    config.Config
+}
+
+// Validates the openrouter transport setting.
+func validateOpenRouterConfig(cfg config.Config) error {
+	if err := validateAPIValue(
+		"openrouter.api", cfg.OpenRouter.API,
+	); err != nil {
+
+		return err
+	}
+
+	if err := validateModelAPIs(cfg); err != nil {
+
+		return err
+	}
+
+	return validateModelReasoningEfforts(cfg)
+}
+
+// OpenRouter text models serve both transports, so auto keeps the
+// existing Chat Completions default; responses must be explicit.
+func openRouterTransportFor(
+	cfg config.Config, model string,
+) openAITransport {
+	api := cfg.OpenRouter.API
+	if override := modelAPI(cfg, model); override != "" {
+		api = override
+	}
+
+	return resolveOpenAITransport(api, false)
 }
 
 // Returns a new OpenRouter provider with a 120s HTTP client timeout.
-//
-// The baseURL is normalized — any trailing /v1 is stripped so that the
-// shared doOpenAIRequest appends /v1 without doubling.
 func newOpenRouterProvider(
 	baseURL, apiKey, model string,
 	cfg config.Config,
 ) *openRouterProvider {
 	return &openRouterProvider{
-		baseURL: normalizeBaseURL(baseURL),
-		apiKey:  apiKey,
-		model:   model,
-		client: &http.Client{
-			Timeout: 120 * time.Second,
-		},
+		model: model,
+		client: newOpenAIClient(
+			openRouterPlatform, baseURL, apiKey, 120*time.Second, nil,
+		),
 		cfg: cfg,
 	}
 }
@@ -51,10 +73,36 @@ func (o *openRouterProvider) Chat(
 		model = o.model
 	}
 
+	if openRouterTransportFor(o.cfg, model) == openAITransportResponses {
+		return doResponsesChat(
+			ctx, o.client, model, req,
+			modelReasoningEffort(o.cfg, model),
+		)
+	}
+
+	body := openRouterChatRequestBody(model, req, false)
+	cr, err := doChatCompletions(ctx, o.client, model, body)
+	if err != nil {
+
+		return ChatResponse{}, fmt.Errorf("openrouter chat: %w", err)
+	}
+
+	return cr, nil
+}
+
+// Builds a Chat Completions request for OpenRouter.
+func openRouterChatRequestBody(
+	model string, req ChatRequest, stream bool,
+) openaiRequest {
 	body := openaiRequest{
 		Model:    model,
 		Messages: buildOpenAIMessages(req),
 		Tools:    buildOpenAITools(req.Tools),
+		Stream:   stream,
+	}
+
+	if stream {
+		body.StreamOptions = &streamOptions{IncludeUsage: true}
 	}
 
 	// Reasoning models (o-series, gpt-5.x) require
@@ -67,18 +115,7 @@ func (o *openRouterProvider) Chat(
 		}
 	}
 
-	resp, err := doOpenAIRequest(
-		ctx, o.client, o.baseURL, o.apiKey, "openrouter", body,
-	)
-	if err != nil {
-		return ChatResponse{}, fmt.Errorf("openrouter chat: %w", err)
-	}
-
-	cr, err := parseOpenAIResponse(resp)
-	if err != nil {
-		return ChatResponse{}, fmt.Errorf("openrouter chat: %w", err)
-	}
-	return cr, nil
+	return body
 }
 
 // Fetches model info from the OpenRouter /api/v1/models endpoint.
@@ -91,9 +128,8 @@ func (o *openRouterProvider) fetchModelInfo(
 			ContextLength int    `json:"context_length"`
 		} `json:"data"`
 	}
-	if err := fetchModelJSON(
-		ctx, o.client, o.baseURL+"/v1/models", "openrouter",
-		&resp, http.Header{"Authorization": {"Bearer " + o.apiKey}},
+	if err := o.client.getJSON(
+		ctx, openRouterPlatform.modelsPath, &resp,
 	); err != nil {
 		return ModelInfo{}, err
 	}
@@ -124,11 +160,31 @@ func (o *openRouterProvider) ModelInfo(
 	return FetchModelInfo(ctx, o, model, o.cfg)
 }
 
-// Streams a chat response (not yet implemented for OpenRouter).
+// Streams a response over Chat Completions or Responses.
 func (o *openRouterProvider) ChatStream(
-	_ context.Context, _ ChatRequest,
+	ctx context.Context, req ChatRequest,
 ) (<-chan StreamEvent, error) {
-	return nil, fmt.Errorf("openrouter: streaming not yet supported")
+	model := req.Model
+	if model == "" {
+		model = o.model
+	}
+
+	if openRouterTransportFor(o.cfg, model) == openAITransportResponses {
+
+		return doResponsesChatStream(
+			ctx, o.client, model, req,
+			modelReasoningEffort(o.cfg, model),
+		)
+	}
+
+	body := openRouterChatRequestBody(model, req, true)
+	events, err := doChatCompletionsStream(ctx, o.client, model, body)
+	if err != nil {
+
+		return nil, fmt.Errorf("openrouter chat: %w", err)
+	}
+
+	return events, nil
 }
 
 // Fetches available models from the OpenRouter /v1/models endpoint,
@@ -142,9 +198,8 @@ func (o *openRouterProvider) ListModels(
 			ContextLength int    `json:"context_length"`
 		} `json:"data"`
 	}
-	if err := fetchModelJSON(
-		ctx, o.client, o.baseURL+"/v1/models", "openrouter",
-		&resp, http.Header{"Authorization": {"Bearer " + o.apiKey}},
+	if err := o.client.getJSON(
+		ctx, openRouterPlatform.modelsPath, &resp,
 	); err != nil {
 		return nil, err
 	}

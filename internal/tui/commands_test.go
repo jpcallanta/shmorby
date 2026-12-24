@@ -418,6 +418,40 @@ func TestContextCommand_NoArgs(t *testing.T) {
 	}
 }
 
+// Checks that context output includes the active tool transport.
+func TestContextModelCommand_ToolCalling(t *testing.T) {
+	m := newModelWithContext(t)
+	m.modelInfo.ToolCalling = "Responses API"
+
+	m.contextModelCmd()
+	if len(m.output) == 0 {
+		t.Fatal("expected model info output")
+	}
+	if !strings.Contains(
+		m.output[len(m.output)-1].text, "Tool calling: Responses API",
+	) {
+		t.Errorf("want tool transport, got %q",
+			m.output[len(m.output)-1].text)
+	}
+}
+
+// Checks fallback model metadata is labeled accurately.
+func TestContextModelCommand_FallbackSource(t *testing.T) {
+	m := newModelWithContext(t)
+	m.model = "unknown-model"
+	m.provider = &capabilityProvider{
+		fakeProvider: fakeProvider{name: "openai"},
+		info:         llm.ModelInfo{ContextWindow: 8192},
+		err:          llm.ErrModelInfoFallback,
+	}
+
+	m.contextModelCmd()
+	got := m.output[len(m.output)-1].text
+	if !strings.Contains(got, "Context window: 8k (source: fallback)") {
+		t.Errorf("want fallback source label, got %q", got)
+	}
+}
+
 // TestContextCommand_Compress manually triggers compression.
 func TestContextCommand_Compress(t *testing.T) {
 	m := newModelWithContext(t)

@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"shmorby/internal/session"
-	"shmorby/internal/xuuid"
+	"shmorby/internal/util"
 )
 
 // Decision is a user's response to an approval request.
@@ -121,7 +121,7 @@ func (s *Service) Request(
 		}
 	}
 
-	id, err := xuuid.New()
+	id, err := util.NewUUID()
 	if err != nil {
 		slog.Warn("generate approval id failed", "err", err)
 

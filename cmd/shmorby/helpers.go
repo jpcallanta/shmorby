@@ -16,6 +16,7 @@ import (
 	"shmorby/internal/config"
 	ctxcomp "shmorby/internal/context"
 	"shmorby/internal/execution"
+	"shmorby/internal/herdr"
 	"shmorby/internal/ledger"
 	"shmorby/internal/llm"
 	"shmorby/internal/memory"
@@ -23,8 +24,6 @@ import (
 	"shmorby/internal/session"
 	"shmorby/internal/tools"
 	"shmorby/internal/tui"
-	tuicl "shmorby/internal/tui/clipboard"
-	"shmorby/internal/tui/styles"
 )
 
 // Wires all configured tools onto the registry and returns the
@@ -60,6 +59,11 @@ func registerTools(
 	if cfg.Tools.Sudo.Enabled {
 		tSudo := tools.NewSudoTool(cfg.Permission.Sudo, nil)
 		tSudo.SetDefaultTimeout(cfg.Tools.Timeout)
+		tSudo.SetSudoAuth(tools.SudoAuth{
+			Mode:         cfg.Tools.Sudo.Auth,
+			PasswordFile: cfg.Tools.Sudo.PasswordFile,
+			Askpass:      cfg.Tools.Sudo.Askpass,
+		})
 		if err := reg.Register(tSudo); err != nil {
 			slog.Warn("sudo tool registration failed", "err", err)
 		}
@@ -538,7 +542,14 @@ func runTUIOrREPL(
 	approvals *approval.Service,
 	subagentEventChan chan tools.SubagentEvent,
 	appBackend backend.Backend,
+	herdrOpts herdr.Options,
 ) error {
+	reporter := herdr.FromEnv(herdrOpts)
+	if reporter != nil {
+		reporter.Start(ctx, appBackend)
+		defer reporter.Close()
+	}
+
 	if !noTuiFlag && agent.IsStdoutTerminal() {
 		return runTUI(
 			ctx, cfg, provider, sess,
@@ -585,7 +596,7 @@ func runTUI(
 	subagentEventChan chan tools.SubagentEvent,
 	appBackend backend.Backend,
 ) error {
-	if err := tuicl.Init(); err != nil {
+	if err := tui.Init(); err != nil {
 		slog.Warn("clipboard unavailable, copy/paste disabled",
 			"err", err)
 	}
@@ -597,7 +608,7 @@ func runTUI(
 
 	// Register external themes so tui.theme can select them.
 	for _, path := range cfg.TUI.ThemeFiles {
-		if err := styles.LoadThemeFile(path); err != nil {
+		if err := tui.LoadThemeFile(path); err != nil {
 			return fmt.Errorf("load theme file: %w", err)
 		}
 	}

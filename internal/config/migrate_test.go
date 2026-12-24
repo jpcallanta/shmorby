@@ -22,6 +22,7 @@ ollama:
 openai:
   timeout: 120
 opencode_zen:
+  api: auto
   base_url: https://opencode.ai/zen
 agent:
   default: operate
@@ -506,6 +507,80 @@ openai:
 	}
 }
 
+func TestValidateFile_OpenAIPlatformAuth(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{
+			name: "azure valid",
+			content: `provider: ollama
+openai:
+  platform: azure
+  base_url: https://res.openai.azure.com
+`,
+		},
+		{
+			name: "bad platform",
+			content: `provider: ollama
+openai:
+  platform: aws
+`,
+			wantErr: "openai.platform",
+		},
+		{
+			name: "bad auth",
+			content: `provider: ollama
+openai:
+  auth: oauth
+`,
+			wantErr: "openai.auth",
+		},
+		{
+			name: "azure missing base url",
+			content: `provider: ollama
+openai:
+  platform: azure
+`,
+			wantErr: "openai.base_url",
+		},
+		{
+			name: "openai api key auth",
+			content: `provider: ollama
+openai:
+  auth: api_key
+`,
+			wantErr: "requires the azure platform",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.yaml")
+			if err := os.WriteFile(
+				path, []byte(tc.content), 0600,
+			); err != nil {
+				t.Fatal(err)
+			}
+
+			err := ValidateFile(path)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("want no error, got %v", err)
+				}
+
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("want error containing %q, got %v",
+					tc.wantErr, err)
+			}
+		})
+	}
+}
+
 func TestValidateFile_MissingMemoryDBPath(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "config.yaml")
@@ -619,6 +694,201 @@ agent:
 	}
 	if !strings.Contains(out, "default: chat") {
 		t.Error("existing agent.default was overwritten")
+	}
+}
+
+func TestMigrate_RenamesLegacyNavigation(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "old.yaml")
+	dst := filepath.Join(dir, "config.yaml")
+
+	content := `provider: ollama
+tui:
+  navigation:
+    follow_mode: false
+    scroll_lines_per_tick: 2
+  nav:
+    follow_mode: true
+    scroll_lines_per_tick: 5
+`
+	if err := os.WriteFile(src, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Migrate(src, dst); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+
+	data, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("read dest: %v", err)
+	}
+	out := string(data)
+
+	if strings.Contains(out, "navigation:") {
+		t.Error("legacy tui.navigation key was not renamed")
+	}
+	for _, want := range []string{
+		"nav:",
+		"follow_mode: false",
+		"scroll_lines_per_tick: 2",
+		"history_size: 100",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing migrated value %q", want)
+		}
+	}
+}
+
+func TestMigrate_RenamesLegacyNavigationWithoutCurrentSection(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "old.yaml")
+	dst := filepath.Join(dir, "config.yaml")
+
+	content := `provider: ollama
+tui:
+  navigation:
+    follow_mode: false
+    scroll_lines_per_tick: 2
+`
+	if err := os.WriteFile(src, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Migrate(src, dst); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+
+	data, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("read dest: %v", err)
+	}
+	out := string(data)
+
+	if strings.Contains(out, "navigation:") {
+		t.Error("legacy tui.navigation key was not renamed")
+	}
+	for _, want := range []string{
+		"follow_mode: false",
+		"scroll_lines_per_tick: 2",
+		"history_size: 100",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing migrated value %q", want)
+		}
+	}
+}
+
+func TestMigrate_RenamesLegacyNavigationWithScalarCurrent(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "old.yaml")
+	dst := filepath.Join(dir, "config.yaml")
+
+	content := `provider: ollama
+tui:
+  navigation: legacy_scalar
+  nav: current_scalar
+`
+	if err := os.WriteFile(src, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Migrate(src, dst); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+
+	data, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("read dest: %v", err)
+	}
+	out := string(data)
+
+	if strings.Contains(out, "navigation:") {
+		t.Error("legacy tui.navigation key survived")
+	}
+	if !strings.Contains(out, "nav: current_scalar") {
+		t.Errorf("current nav value missing:\n%s", out)
+	}
+}
+
+func TestMigrate_RenamesLegacyNavigationWithNestedConflict(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "old.yaml")
+	dst := filepath.Join(dir, "config.yaml")
+
+	content := `provider: ollama
+tui:
+  navigation:
+    follow_mode: false
+    scroll_lines_per_tick: 2
+  nav:
+    follow_mode: true
+    scroll_lines_per_tick: 99
+    scroll_acceleration: custom
+`
+	if err := os.WriteFile(src, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Migrate(src, dst); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+
+	data, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("read dest: %v", err)
+	}
+	out := string(data)
+
+	if strings.Contains(out, "navigation:") {
+		t.Error("legacy tui.navigation key survived")
+	}
+	for _, want := range []string{
+		"follow_mode: false",
+		"scroll_lines_per_tick: 99",
+		"scroll_acceleration: custom",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing expected value %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestMigrate_RenamedNavigationKeepsCurrentCustomValues(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "old.yaml")
+	dst := filepath.Join(dir, "config.yaml")
+
+	content := `provider: ollama
+tui:
+  navigation:
+    follow_mode: true
+    scroll_lines_per_tick: 2
+  nav:
+    follow_mode: false
+    scroll_lines_per_tick: 8
+`
+	if err := os.WriteFile(src, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Migrate(src, dst); err != nil {
+		t.Fatalf("Migrate failed: %v", err)
+	}
+
+	data, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("read dest: %v", err)
+	}
+	out := string(data)
+
+	for _, want := range []string{
+		"follow_mode: false",
+		"scroll_lines_per_tick: 8",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing current custom value %q", want)
+		}
 	}
 }
 
@@ -865,5 +1135,89 @@ tools:
 			t.Errorf("DryMigrate output not sorted: want %q <= %q in %v",
 				keys[i-1], keys[i], keys)
 		}
+	}
+}
+
+// TestMigrate_BackfillsSudoAuth checks the default auth backfill.
+func TestMigrate_BackfillsSudoAuth(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "old.yaml")
+	dst := filepath.Join(dir, "config.yaml")
+
+	if err := os.WriteFile(src, []byte("provider: ollama\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(src, dst); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	data, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "auth: passwordless") {
+		t.Errorf("want auth backfill, got:\n%s", data)
+	}
+}
+
+// TestShowDefaults_IncludesSudoAuth checks config show output.
+func TestShowDefaults_IncludesSudoAuth(t *testing.T) {
+	if !strings.Contains(ShowDefaults(), "auth: passwordless") {
+		t.Error("ShowDefaults missing tools.sudo.auth")
+	}
+}
+
+// TestValidateFile_SudoAuth checks ValidateFile covers auth rules.
+func TestValidateFile_SudoAuth(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		wantErr bool
+	}{
+		{
+			name: "file without password_file",
+			content: `provider: ollama
+tools:
+  sudo:
+    auth: file
+`,
+			wantErr: true,
+		},
+		{
+			name: "relative askpass",
+			content: `provider: ollama
+tools:
+  sudo:
+    auth: askpass
+    askpass: helper.sh
+`,
+			wantErr: true,
+		},
+		{
+			name: "valid prompt",
+			content: `provider: ollama
+tools:
+  sudo:
+    auth: prompt
+`,
+			wantErr: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(
+				path, []byte(tc.content), 0600,
+			); err != nil {
+				t.Fatal(err)
+			}
+			err := ValidateFile(path)
+			if tc.wantErr && err == nil {
+				t.Error("want validation error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Errorf("unexpected validation error: %v", err)
+			}
+		})
 	}
 }

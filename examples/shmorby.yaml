@@ -1,3 +1,6 @@
+# Runtime updates via `/set` and `shmorby config set` patch this YAML file
+# without reformatting unrelated comments. Deferred keys report
+# `restart to apply`; literal secrets require `/set --save` to persist.
 # ── Provider ────────────────────
 # Choose one: ollama | openai | openrouter | opencode_zen
 # Default: ollama (no API key needed for local LLM)
@@ -17,16 +20,22 @@ ollama:
   base_url: http://127.0.0.1:11434
 
 openai:
+  api: auto                  # auto | chat | responses
   api_key: ""
   api_key_env: ""           # optional: read key from env var
   base_url: ""
+  platform: openai           # openai | azure
+  auth: ""                   # bearer | api_key (Azure); empty = default
   organization: ""
+  reasoning_effort: ""      # optional global reasoning effort
   timeout: 120
 
 openrouter:
+  api: auto                  # auto | chat | responses
   api_key: ""
 
 opencode_zen:
+  api: auto                  # auto | chat | responses
   api_key: ""
   base_url: ""
 
@@ -50,6 +59,9 @@ tools:
     enabled: true
   sudo:
     enabled: false
+    auth: passwordless        # passwordless | prompt | file | askpass
+    password_file: ""        # required for auth: file; 0600, owned by you
+    askpass: ""              # required for auth: askpass; absolute path
   aws:
     enabled: false
   websearch:
@@ -81,17 +93,30 @@ permission:
   file_write: ask            # code mode: create/overwrite files
   grep: allow                # code mode: search file contents
   interactive: true
+  # Built-in rule presets: destructive, service, package, network,
+  # user, ssh, aws, sudo. Custom rules below run before presets.
   presets: []
+  # Ordered rules for shell, ssh, sudo, and aws commands: first
+  # match wins. Commands are normalized (whitespace, common path
+  # prefixes, env wrappers) before matching; a tool-level deny
+  # always wins. action is allow | ask | deny.
+  # rules:
+  #   - match: "rm -rf *"
+  #     action: deny
+  #     reason: "recursive delete"
   rules: []
 
 # ── Model overrides ────────────
 # Per-model metadata overrides. supports_vision controls whether
 # clipboard-pasted images may be sent to the model; when unset,
 # vision is inferred from the model name (conservative heuristic).
-# Models:
+# models:
 #   gpt-5.6-sol:
 #     context_window: 1050000
 #     max_output_tokens: 128000
+#     reasoning_effort: none # optional per-model override
+#     api: auto              # optional transport override
+#     tokenizer_model: ""   # reserved; parsed but not yet used
 #     supports_vision: true
 models: {}
 
@@ -127,7 +152,8 @@ tui:
   # Generates meaningful labels from tool name and command (no LLM needed).
   # Examples: "running df -h", "ssh: uptime", "searching: golang concurrency"
   # Set to "off" to disable.
-  # status_model: "off"  # disable status descriptions
+  # status_model: "off"    # disable status descriptions
+  # status_provider: ""    # empty = use the main model's provider
   nav:
     follow_mode: true
     scroll_lines_per_tick: 5
@@ -136,6 +162,11 @@ tui:
     # there is no configurable keybinds section.
     scroll_acceleration:
       enabled: false
+    # @-reference sources (alias/path). Reserved: parsed, but the
+    # TUI reference engine is not populated with them yet.
+    # references:
+    #   - alias: runbooks
+    #     path: ~/runbooks/README.md
     references: []
   logging:
     enabled: true

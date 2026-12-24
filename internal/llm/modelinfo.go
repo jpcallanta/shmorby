@@ -61,7 +61,7 @@ func FetchModelInfo(
 					MaxOutputTokens: override.MaxOutputTokens,
 				}
 				info = resolveVision(model, info, cfg)
-				modelInfoCache.Store(model, cachedModelInfo{info: info})
+				storeModelInfo(model, info, false, fetcher)
 
 				return info, nil
 			}
@@ -73,7 +73,7 @@ func FetchModelInfo(
 	info, err := fetcher.fetchModelInfo(ctx, model)
 	if err == nil {
 		info = resolveVision(model, info, cfg)
-		modelInfoCache.Store(model, cachedModelInfo{info: info})
+		storeModelInfo(model, info, false, fetcher)
 
 		return info, nil
 	}
@@ -90,7 +90,7 @@ func FetchModelInfo(
 				MaxOutputTokens: override.MaxOutputTokens,
 			}
 			info = resolveVision(model, info, cfg)
-			modelInfoCache.Store(model, cachedModelInfo{info: info})
+			storeModelInfo(model, info, false, fetcher)
 
 			return info, nil
 		}
@@ -107,9 +107,23 @@ func FetchModelInfo(
 	// Cache the guess so repeated lookups of an unknown model do not
 	// re-hit the network or repeat the WARN log. Marked guessed so a
 	// config override added later still takes precedence.
-	modelInfoCache.Store(model, cachedModelInfo{info: info, guessed: true})
+	storeModelInfo(model, info, true, fetcher)
 
 	return info, ErrModelInfoFallback
+}
+
+// Stores provider-neutral metadata for later lookups.
+func storeModelInfo(
+	model string, info ModelInfo, guessed bool, fetcher ModelInfoFetcher,
+) {
+	if _, ok := fetcher.(*openaiProvider); ok {
+		info.ToolCalling = ""
+		info.SupportsTools = true
+	}
+
+	modelInfoCache.Store(model, cachedModelInfo{
+		info: info, guessed: guessed,
+	})
 }
 
 // InvalidateModelInfo removes a model from the cache.
@@ -125,7 +139,7 @@ func InvalidateModelInfo(model string) {
 // feature is refused, not broken.
 var visionModelPrefixes = []string{
 	// OpenAI
-	"gpt-4o", "gpt-4.1", "gpt-5", "o3", "o4-mini",
+	"gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "o3", "o4-mini",
 	// Anthropic / Google
 	"claude-", "gemini-",
 	// Popular Ollama vision models

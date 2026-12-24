@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 	"shmorby/internal/config"
 	"shmorby/internal/exec"
 	"shmorby/internal/health"
@@ -42,7 +43,9 @@ func runDoctor(cmd *cobra.Command, _ []string) error {
 	)
 	defer cancel()
 
-	cfg, err := config.Load(config.LoadOptions{})
+	cfg, err := config.Load(config.LoadOptions{
+		ConfigFile: configFile,
+	})
 	if err != nil {
 		// Continue with defaults when config is unusable.
 		fmt.Fprintf(os.Stderr,
@@ -54,16 +57,29 @@ func runDoctor(cmd *cobra.Command, _ []string) error {
 	exe := exec.OSExecutor{}
 	client := &http.Client{Timeout: 5 * time.Second}
 
+	configPath := doctorConfigPath()
 	info := health.ProviderInfo{
-		Provider:           cfg.Provider,
-		OllamaBaseURL:      cfg.Ollama.BaseURL,
-		OpenAIBaseURL:      cfg.OpenAI.BaseURL,
-		OpencodeZenBaseURL: cfg.OpencodeZen.BaseURL,
-		MemoryProvider:     cfg.Memory.Embedding.Provider,
-		MemoryDBPath:       util.ExpandPath(cfg.Memory.DBPath),
-		AuditDBPath:        util.ExpandPath(cfg.Audit.DBPath),
-		LedgerDir:          xdg.UserDataDir(),
-		ConfigFilePath:     userConfigPath(),
+		Provider:            cfg.Provider,
+		OllamaBaseURL:       cfg.Ollama.BaseURL,
+		OpenAIBaseURL:       cfg.OpenAI.BaseURL,
+		OpencodeZenBaseURL:  cfg.OpencodeZen.BaseURL,
+		MemoryProvider:      cfg.Memory.Embedding.Provider,
+		MemoryDBPath:        util.ExpandPath(cfg.Memory.DBPath),
+		AuditDBPath:         util.ExpandPath(cfg.Audit.DBPath),
+		LedgerDir:           xdg.UserDataDir(),
+		ConfigFilePath:      configPath,
+		ConfigValidator:     config.ValidateFile,
+		ConfigMissingFields: config.MissingConfigFields,
+		Sudo: health.SudoInfo{
+			Auth: cfg.Tools.Sudo.Auth,
+			PasswordFile: util.ExpandPath(
+				cfg.Tools.Sudo.PasswordFile,
+			),
+			Askpass: cfg.Tools.Sudo.Askpass,
+			Interactive: term.IsTerminal(
+				int(os.Stdin.Fd()),
+			),
+		},
 	}
 	results := health.RunAll(ctx, info, exe, client)
 
@@ -105,4 +121,11 @@ func runDoctor(cmd *cobra.Command, _ []string) error {
 // the current platform.
 func userConfigPath() string {
 	return filepath.Join(xdg.UserConfigDir(), "config.yaml")
+}
+
+func doctorConfigPath() string {
+	if configFile != "" {
+		return configFile
+	}
+	return userConfigPath()
 }

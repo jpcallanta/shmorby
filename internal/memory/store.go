@@ -15,7 +15,6 @@ import (
 	chromem "github.com/philippgille/chromem-go"
 
 	"shmorby/internal/util"
-	"shmorby/internal/xuuid"
 )
 
 // Store defines the memory storage interface.
@@ -157,7 +156,7 @@ func (s *sqliteStore) Insert(entry MemoryEntry) error {
 	}
 
 	if entry.ID == "" {
-		id, err := xuuid.New()
+		id, err := util.NewUUID()
 		if err != nil {
 			return fmt.Errorf("generate id: %w", err)
 		}

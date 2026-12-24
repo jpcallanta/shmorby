@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
@@ -11,7 +12,9 @@ import (
 	"time"
 
 	"shmorby/internal/audit"
+	"shmorby/internal/config"
 	"shmorby/internal/execution"
+	"shmorby/internal/health"
 	"shmorby/internal/ledger"
 	"shmorby/internal/session"
 )
@@ -116,6 +119,77 @@ func TestHelpOutput_Defaults(t *testing.T) {
 		if !strings.Contains(output, d) {
 			t.Errorf("--help missing default %q", d)
 		}
+	}
+}
+
+func TestDoctorCommand_ConfigFlag(t *testing.T) {
+	flag := rootCmd.PersistentFlags().Lookup("config")
+	if flag == nil {
+		t.Fatal("doctor command is missing --config")
+	}
+
+	oldConfig := configFile
+	oldFlag := flag.Value.String()
+	t.Cleanup(func() {
+		_ = rootCmd.PersistentFlags().Set("config", oldFlag)
+		configFile = oldConfig
+	})
+
+	if err := rootCmd.PersistentFlags().Set(
+		"config", "examples/shmorby.yaml",
+	); err != nil {
+		t.Fatalf("set --config: %v", err)
+	}
+	if got := doctorConfigPath(); got != "examples/shmorby.yaml" {
+		t.Errorf("doctorConfigPath: want examples/shmorby.yaml, got %q", got)
+	}
+}
+
+func TestCheckConfig_RealSchemaWiring(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "shmorby.yaml")
+	content := "provider: ollama\nunknown_option: true\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	res := health.CheckConfig(context.Background(), health.ProviderInfo{
+		ConfigFilePath:      path,
+		ConfigValidator:     config.ValidateFile,
+		ConfigMissingFields: config.MissingConfigFields,
+	})
+	if res.Status != "degraded" {
+		t.Fatalf("want degraded, got %q (%s)", res.Status, res.Details)
+	}
+	if strings.Contains(res.Details, "\n") {
+		t.Errorf("want single-line details, got %q", res.Details)
+	}
+	if !strings.Contains(res.Details, "unknown key") {
+		t.Errorf("want schema error in %q", res.Details)
+	}
+}
+
+func TestCheckConfig_RealMissingFieldsWiring(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "shmorby.yaml")
+	content := "provider: ollama\nmodel: llama3.2\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	res := health.CheckConfig(context.Background(), health.ProviderInfo{
+		ConfigFilePath:      path,
+		ConfigValidator:     config.ValidateFile,
+		ConfigMissingFields: config.MissingConfigFields,
+	})
+	if res.Status != "ok" {
+		t.Fatalf("want ok, got %q (%s)", res.Status, res.Details)
+	}
+	if !strings.Contains(res.Details, "missing config fields") {
+		t.Errorf("want missing fields info in %q", res.Details)
+	}
+	if !strings.Contains(res.Details, "shmorby config migrate") {
+		t.Errorf("want migrate hint in %q", res.Details)
 	}
 }
 
@@ -353,5 +427,71 @@ func TestReportIncompleteAudit_WarnsInFlightOnly(t *testing.T) {
 	}
 	if strings.Contains(log, "exec-historic") {
 		t.Errorf("unexpected warning for historical row, log: %s", log)
+	}
+}
+
+func TestConfigCommands_SetGetUnsetPath(t *testing.T) {
+	configHome := t.TempDir()
+	dataHome := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", configHome)
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	path := filepath.Join(t.TempDir(), "shmorby.yaml")
+	if err := os.WriteFile(path,
+		[]byte("provider: ollama\ncontext:\n  mode: auto # keep\n"),
+		0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldConfig := configFile
+	defer func() {
+		configFile = oldConfig
+		_ = rootCmd.PersistentFlags().Set("config", oldConfig)
+	}()
+
+	run := func(args ...string) (string, error) {
+		buf := new(bytes.Buffer)
+		rootCmd.SetOut(buf)
+		rootCmd.SetErr(buf)
+		rootCmd.SetArgs(args)
+		err := rootCmd.Execute()
+		return buf.String(), err
+	}
+
+	if _, err := run("--config", path, "config", "set",
+		"context.mode", "conservative", "--file", path); err != nil {
+		t.Fatalf("config set: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "mode: conservative # keep") {
+		t.Errorf("config set lost comment or value: %q", data)
+	}
+	out, err := run("--config", path, "config", "get",
+		"context.mode", "--origin")
+	if err != nil {
+		t.Fatalf("config get: %v", err)
+	}
+	if !strings.Contains(out, "conservative") ||
+		!strings.Contains(out, "supplied by") {
+		t.Errorf("config get output = %q", out)
+	}
+	out, err = run("--config", path, "config", "path")
+	if err != nil {
+		t.Fatalf("config path: %v", err)
+	}
+	if !strings.Contains(out, filepath.Base(path)) {
+		t.Errorf("config path output = %q", out)
+	}
+	if _, err := run("--config", path, "config", "unset",
+		"context.mode", "--file", path); err != nil {
+		t.Fatalf("config unset: %v", err)
+	}
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "mode:") {
+		t.Errorf("config unset kept mode key: %q", data)
 	}
 }

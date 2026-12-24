@@ -1,0 +1,18 @@
+Shmorby - an autonomous AI sysadmin agent.
+
+Copyright (C) 2025–2026 jpcallanta and contributors
+
+Shmorby is free software under the GNU General Public License, version
+3 or later (GPL-3.0-or-later). The full text is in LICENSE; the
+warranty and liability summary is in NOTICE.md.
+
+Individual contributions remain copyright their respective authors and
+are licensed under the GNU General Public License, version 3 or later.
+
+This program is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+The Go modules linked into the binary are licensed separately under
+MIT, BSD-3-Clause, Apache-2.0, and MPL-2.0. Copyright notices and full
+license texts are in THIRD_PARTY_NOTICES.md.

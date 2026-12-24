@@ -1,8 +1,11 @@
 package agent
 
 import (
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -11,6 +14,13 @@ import (
 	ctxcomp "shmorby/internal/context"
 	"shmorby/internal/llm"
 	"shmorby/internal/tools"
+
+	"gopkg.in/yaml.v3"
+)
+
+var (
+	// ErrModelSelectionUnchanged reports that a selection had no changes.
+	ErrModelSelectionUnchanged = errors.New("model selection unchanged")
 )
 
 // ParamInfo describes one overrideable parameter for /help output.
@@ -25,9 +35,10 @@ type ParamInfo struct {
 // ConfigOverrider applies runtime config changes and propagates them
 // to the affected runtime components.
 type ConfigOverrider struct {
-	cfg      *config.Config
-	mu       sync.RWMutex
-	provider *llm.Provider
+	cfg       *config.Config
+	mu        sync.RWMutex
+	provider  *llm.Provider
+	sessionID string
 
 	registry   *tools.Registry
 	compressor *ctxcomp.Compressor
@@ -40,6 +51,34 @@ type ConfigOverrider struct {
 	// session's persisted metadata can be kept in sync with the
 	// live config.
 	sessionMetaUpdater func()
+	configWriter       func(string, []byte, bool, string, bool) (string, error)
+	configUnsetter     func(string, string, bool) (bool, string, error)
+	configWriteCheck   func(string, []byte, string, bool) error
+	configUnsetCheck   func(string, string, bool) error
+	configPathResolver func(string) (string, error)
+	configAudit        func(ConfigMutation) error
+	configEvent        func(ConfigMutation) error
+}
+
+// ConfigMutation describes a redacted config update for audit and events.
+type ConfigMutation struct {
+	Key           string
+	OldValue      string
+	ValueRedacted string
+	Apply         string
+	Status        string
+	Saved         bool
+	Path          string
+}
+
+// SetOptions controls one runtime config mutation.
+type SetOptions struct {
+	SessionOnly bool
+	SaveSecret  bool
+	Force       bool
+	YAML        bool
+	String      bool
+	File        string
 }
 
 // OverriderOption is a functional option for attaching optional references.
@@ -55,6 +94,55 @@ func WithLogLevelSetter(fn func(level string)) OverriderOption {
 // session's persisted metadata so they survive a restart.
 func WithSessionMetaUpdater(fn func()) OverriderOption {
 	return func(co *ConfigOverrider) { co.sessionMetaUpdater = fn }
+}
+
+// Sets the config writer used for persistent runtime mutations.
+func WithConfigWriter(
+	fn func(string, []byte, bool, string, bool) (string, error),
+) OverriderOption {
+	return func(co *ConfigOverrider) { co.configWriter = fn }
+}
+
+// Sets the preflight check for persistent runtime config values.
+func WithConfigWriteCheck(
+	fn func(string, []byte, string, bool) error,
+) OverriderOption {
+	return func(co *ConfigOverrider) { co.configWriteCheck = fn }
+}
+
+// Sets the config path remover used by persistent runtime unsets.
+func WithConfigUnsetter(
+	fn func(string, string, bool) (bool, string, error),
+) OverriderOption {
+	return func(co *ConfigOverrider) { co.configUnsetter = fn }
+}
+
+// Sets the preflight check for persistent runtime config removals.
+func WithConfigUnsetCheck(
+	fn func(string, string, bool) error,
+) OverriderOption {
+	return func(co *ConfigOverrider) { co.configUnsetCheck = fn }
+}
+
+// Sets the path resolver used by the interactive config path command.
+func WithConfigPathResolver(fn func(string) (string, error)) OverriderOption {
+	return func(co *ConfigOverrider) { co.configPathResolver = fn }
+}
+
+// Sets callbacks for config mutation audit and event publication.
+func WithConfigMutationObservers(
+	audit func(ConfigMutation) error,
+	event func(ConfigMutation) error,
+) OverriderOption {
+	return func(co *ConfigOverrider) {
+		co.configAudit = audit
+		co.configEvent = event
+	}
+}
+
+// Sets the session ID for rebuilt providers that require it.
+func WithSessionID(id string) OverriderOption {
+	return func(co *ConfigOverrider) { co.sessionID = id }
 }
 
 // Sets the memory store for runtime config propagation.
@@ -88,138 +176,521 @@ func NewConfigOverrider(
 	return co
 }
 
-// Applies a config override at runtime.
-// Returns a user-facing message or an error.
-func (co *ConfigOverrider) Set(param, value string) (msg string, err error) {
+// ConfigPath returns the selected YAML write target.
+func (co *ConfigOverrider) ConfigPath(file string) (string, error) {
+	co.mu.RLock()
+	defer co.mu.RUnlock()
+	if co.configPathResolver == nil {
+		return "", fmt.Errorf("config path is unavailable")
+	}
+	return co.configPathResolver(file)
+}
+
+// Set applies a config override using the default persistence policy.
+func (co *ConfigOverrider) Set(param, value string) (string, error) {
+	return co.SetWithOptions(param, value, SetOptions{})
+}
+
+// Applies a provider, model, and optional per-model reasoning selection
+// as one live config mutation. File writes use the existing single-key
+// writer and can therefore partially succeed. An unchanged selection
+// returns ErrModelSelectionUnchanged.
+func (co *ConfigOverrider) SetMany(
+	paths, values []string, opts SetOptions,
+) (string, error) {
 	co.mu.Lock()
 	defer co.mu.Unlock()
 
-	// Notify the session metadata updater after a successful change
-	// so persisted metadata reflects the current runtime values.
-	defer func() {
-		if err == nil && co.sessionMetaUpdater != nil {
-			co.sessionMetaUpdater()
-		}
-	}()
-
-	switch param {
-	// --- Provider & Model ---
-	case "provider":
-		return co.setProvider(value)
-	case "model":
-		return co.setModel(value)
-	case "apikey":
-		return co.setAPIKey(value)
-
-	// --- Agent ---
-	case "agent.default":
-		return co.setAgentDefault(value)
-	case "agent.max_tool_iterations":
-		return co.setAgentMaxToolIterations(value)
-	case "agent.shell":
-		return co.setAgentShell(value)
-
-	// --- Tools ---
-	case "tools.timeout":
-		return co.setToolsTimeout(value)
-	case "tools.shell.enabled":
-		return co.setToolEnabled(tools.ToolShell, value,
-			func(b bool) { co.cfg.Tools.Shell.Enabled = b },
-			func() tools.Tool {
-				return tools.NewShellTool(
-					co.cfg.Agent.Shell,
-					co.cfg.Scope.Workdir,
-					co.cfg.Permission.Shell,
-				)
-			})
-	case "tools.sudo.enabled":
-		return co.setToolEnabled(tools.ToolSudo, value,
-			func(b bool) { co.cfg.Tools.Sudo.Enabled = b },
-			func() tools.Tool {
-				return tools.NewSudoTool(
-					co.cfg.Permission.Sudo, nil,
-				)
-			})
-	case "tools.aws.enabled":
-		return co.setToolEnabled(tools.ToolAWS, value,
-			func(b bool) { co.cfg.Tools.AWS.Enabled = b },
-			func() tools.Tool {
-				return tools.NewAWSTool(
-					co.cfg.Permission.AWS, nil,
-				)
-			})
-
-	// --- Permissions ---
-	case "permission.shell", "permission.ssh",
-		"permission.sudo", "permission.aws",
-		"permission.find", "permission.file_read",
-		"permission.file_edit", "permission.file_write",
-		"permission.grep":
-		return co.setPermission(param, value)
-	case "permission.interactive":
-		return co.setPermissionInteractive(value)
-
-	// --- TUI ---
-	case "tui.fullscreen":
-		return co.setTUIFullscreen(value)
-	case "tui.mouse":
-		return co.setTUIMouse(value)
-	case "tui.theme":
-		return co.setTUITheme(value)
-	case "tui.glamour.enabled":
-		return co.setTUIGlamour(value)
-	case "tui.logging.default_level":
-		return co.setTUILogLevel(value)
-	case "tui.logging.enabled":
-		return co.setTUILogEnabled(value)
-
-	// --- Memory ---
-	case "memory.auto_capture":
-		return co.setMemoryAutoCapture(value)
-
-	// --- Context ---
-	case "context.mode", "context.enabled",
-		"context.threshold", "context.offload_to_memory":
-		return co.setContext(param, value)
-
-	// --- Requires restart ---
-	case "ollama.base_url", "openai.api_key", "openai.base_url",
-		"openai.organization", "openai.timeout",
-		"openrouter.api_key", "opencode_zen.api_key",
-		"opencode_zen.base_url",
-		"scope.workdir", "scope.instructions",
-		"tui.theme_files",
-		"memory.db_path", "memory.max_entries",
-		"memory.embedding.provider", "memory.embedding.model",
-		"memory.embedding.base_url", "memory.embedding.dimensions",
-		"context.summary_model", "context.summary_provider",
-		"context.fallback_context_window",
-		"context.max_tool_output_lines",
-		"context.max_tool_output_bytes",
-		"context.min_messages_to_compress",
-		"context.max_tool_output_tokens",
-		"ledger.enabled":
+	if co.provider == nil || *co.provider == nil {
+		return "", fmt.Errorf("live provider unavailable")
+	}
+	if len(paths) == 0 || len(paths) != len(values) {
 		return "", fmt.Errorf(
-			"%s cannot be changed at runtime (requires restart)",
-			param,
-		)
-
-	default:
-		if strings.HasPrefix(param, "models.") ||
-			strings.HasPrefix(param, "permission.presets") ||
-			strings.HasPrefix(param, "permission.rules") ||
-			strings.HasPrefix(param, "tui.nav.") ||
-			strings.HasPrefix(param, "tui.nav.keybinds.") {
-			return "", fmt.Errorf(
-				"%s cannot be changed at runtime (requires restart)",
-				param,
-			)
-		}
-		return "", fmt.Errorf(
-			"unknown config parameter %q - try /help",
-			param,
+			"paths and values must have the same non-zero length",
 		)
 	}
+
+	candidate := *co.cfg
+	var err error
+	keys := make([]config.Key, len(paths))
+	encoded := make([][]byte, len(paths))
+	oldValues := make([]any, len(paths))
+	oldFound := make([]bool, len(paths))
+	unset := make([]bool, len(paths))
+	seen := make(map[string]struct{}, len(paths))
+	for i, path := range paths {
+		if _, ok := seen[path]; ok {
+			return "", fmt.Errorf("duplicate config path %q", path)
+		}
+		seen[path] = struct{}{}
+		key, ok := config.LookupKey(path)
+		if !ok || (path != "provider" && path != "model" &&
+			!isModelReasoningEffortPath(path)) {
+			return "", fmt.Errorf("unsupported config path %q", path)
+		}
+		keys[i] = key
+		oldValues[i], err = config.ConfigValue(*co.cfg, path)
+		oldFound[i] = err == nil
+		if isModelReasoningEffortPath(path) && values[i] == "" {
+			encoded[i], _, err = normalizeSetValue(key, "", opts)
+			if err != nil {
+				return "", err
+			}
+			writerOnly := !opts.SessionOnly && co.configWriter != nil &&
+				co.configUnsetter == nil
+			if writerOnly {
+				candidate, err = config.SetConfigValue(
+					candidate, path, encoded[i],
+				)
+			} else {
+				candidate, err = config.UnsetConfigValue(candidate, path)
+				unset[i] = true
+			}
+			if err != nil {
+				return "", fmt.Errorf("unset %s: %w", path, err)
+			}
+			continue
+		}
+		encoded[i], _, err = normalizeSetValue(key, values[i], opts)
+		if err != nil {
+			return "", err
+		}
+		candidate, err = config.SetConfigValue(candidate, path, encoded[i])
+		if err != nil {
+			return "", fmt.Errorf("set %s: %w", path, err)
+		}
+	}
+	if candidate.Model == "" {
+		return "", fmt.Errorf("model is required")
+	}
+	changedPaths := make([]string, 0, len(paths))
+	changedKeys := make([]config.Key, 0, len(keys))
+	changedEncoded := make([][]byte, 0, len(encoded))
+	changedOldValues := make([]any, 0, len(oldValues))
+	changedUnset := make([]bool, 0, len(unset))
+	for i, path := range paths {
+		changed := oldFound[i] && oldValues[i] != ""
+		if !unset[i] {
+			newValue, newErr := config.ConfigValue(candidate, path)
+			if newErr != nil {
+				return "", newErr
+			}
+			changed = !oldFound[i] ||
+				!reflect.DeepEqual(oldValues[i], newValue)
+		}
+		if changed {
+			changedPaths = append(changedPaths, path)
+			changedKeys = append(changedKeys, keys[i])
+			changedEncoded = append(changedEncoded, encoded[i])
+			changedOldValues = append(changedOldValues, oldValues[i])
+			changedUnset = append(changedUnset, unset[i])
+		}
+	}
+	if len(changedPaths) == 0 {
+		return "", ErrModelSelectionUnchanged
+	}
+	paths, keys, encoded = changedPaths, changedKeys, changedEncoded
+	oldValues, unset = changedOldValues, changedUnset
+	if err := config.ValidateConfigMutation(candidate, "provider"); err != nil {
+		return "", fmt.Errorf("invalid model selection: %w", err)
+	}
+	newProv, err := llm.NewProvider(candidate)
+	if err != nil {
+		return "", fmt.Errorf("cannot apply model selection: %w", err)
+	}
+	if !opts.SessionOnly && co.configWriter != nil {
+		for i, path := range paths {
+			if unset[i] {
+				if co.configUnsetCheck != nil {
+					if err := co.configUnsetCheck(
+						path, opts.File, opts.Force,
+					); err != nil && !errors.Is(
+						err, config.ErrConfigWriteUnavailable,
+					) {
+						return "", err
+					}
+				}
+				continue
+			}
+			if co.configWriteCheck != nil {
+				if err := co.configWriteCheck(
+					path, encoded[i], opts.File, opts.Force,
+				); err != nil && !errors.Is(
+					err, config.ErrConfigWriteUnavailable,
+				) {
+					return "", err
+				}
+			}
+		}
+	}
+
+	*co.cfg = candidate
+	co.swapProvider(newProv)
+	for _, path := range paths {
+		if path == "provider" || path == "model" {
+			llm.InvalidateModelInfo(candidate.Model)
+			break
+		}
+	}
+
+	var writeErrs []error
+	savedPath := ""
+	saved := false
+	// An unset path reaches this loop only when an unsetter is available.
+	if !opts.SessionOnly && co.configWriter != nil {
+		for i, path := range paths {
+			if unset[i] {
+				changed, target, writeErr := co.configUnsetter(
+					path, opts.File, opts.Force,
+				)
+				if writeErr != nil {
+					writeErrs = append(writeErrs, writeErr)
+				} else if changed {
+					saved, savedPath = true, target
+				}
+				continue
+			}
+			target, writeErr := co.configWriter(
+				path, encoded[i], keys[i].Secret, opts.File, opts.Force,
+			)
+			if writeErr != nil {
+				writeErrs = append(writeErrs, writeErr)
+			} else {
+				saved, savedPath = true, target
+			}
+		}
+	}
+	if co.sessionMetaUpdater != nil {
+		co.sessionMetaUpdater()
+	}
+
+	status := "applied"
+	if len(writeErrs) > 0 {
+		status = "unsaved"
+	} else if saved {
+		status = "saved"
+	}
+	for i, path := range paths {
+		newValue, _ := config.ConfigValue(candidate, path)
+		value := ConfigAuditValue(keys[i], newValue)
+		if unset[i] {
+			value = "<unset>"
+		}
+		if err := co.emitConfigMutation(ConfigMutation{
+			Key: path, OldValue: ConfigAuditValue(keys[i], oldValues[i]),
+			ValueRedacted: value, Apply: "live", Status: status,
+			Saved: saved && len(writeErrs) == 0, Path: savedPath,
+		}); err != nil {
+			return "", fmt.Errorf("config changed but notification failed: %w", err)
+		}
+	}
+
+	msg := "model selection applied"
+	switch {
+	case len(writeErrs) > 0:
+		msg += fmt.Sprintf(
+			" (applied; NOT saved: %v)", errors.Join(writeErrs...),
+		)
+	case saved:
+		msg += fmt.Sprintf(" (saved to %s)", savedPath)
+	case opts.SessionOnly:
+		msg += " (not saved; session only)"
+	}
+	return msg, nil
+}
+
+// Unset removes a config value using the default persistence policy.
+func (co *ConfigOverrider) Unset(path string) (string, error) {
+	return co.UnsetWithOptions(path, SetOptions{})
+}
+
+// UnsetWithOptions removes a registered config value and applies its default.
+func (co *ConfigOverrider) UnsetWithOptions(
+	path string, opts SetOptions,
+) (msg string, err error) {
+	co.mu.Lock()
+	defer co.mu.Unlock()
+	key, ok := config.LookupKey(path)
+	if !ok {
+		return "", fmt.Errorf("unknown config parameter %q - try /help", path)
+	}
+	defaultValue, found, err := config.DefaultValue(path)
+	if err != nil {
+		return "", err
+	}
+	var candidate config.Config
+	if found {
+		candidate, err = config.SetConfigValue(*co.cfg, path, defaultValue)
+	} else {
+		candidate, err = config.UnsetConfigValue(*co.cfg, path)
+	}
+	if err != nil {
+		return "", fmt.Errorf("unset %s: %w", path, err)
+	}
+	oldValue, _ := config.ConfigValue(*co.cfg, path)
+	if err := config.ValidateConfigMutation(candidate, path); err != nil {
+		return "", fmt.Errorf("invalid config after unset: %w", err)
+	}
+	liveModelReasoning := isModelReasoningEffortPath(path)
+	var replacement llm.Provider
+	if liveModelReasoning {
+		if co.provider == nil || *co.provider == nil {
+			return "", fmt.Errorf("live provider unavailable")
+		}
+		replacement, err = llm.NewProvider(candidate)
+		if err != nil {
+			return "", fmt.Errorf("cannot apply reasoning effort: %w", err)
+		}
+	}
+	if !opts.SessionOnly && co.configUnsetter != nil &&
+		co.configUnsetCheck != nil {
+		if err := co.configUnsetCheck(path, opts.File, opts.Force); err != nil &&
+			!errors.Is(err, config.ErrConfigWriteUnavailable) {
+			return "", err
+		}
+	}
+	if liveModelReasoning {
+		*co.cfg = candidate
+		co.swapProvider(replacement)
+		llm.InvalidateModelInfo(candidate.Model)
+		msg = path + " removed (default applied)"
+	} else if !key.Restart {
+		if found {
+			_, normalized, encodeErr := config.EncodeValue(
+				key, string(defaultValue), false,
+			)
+			if encodeErr == nil {
+				msg, err = co.setLegacy(path, normalized)
+			} else {
+				msg, err = "", encodeErr
+			}
+		} else {
+			*co.cfg = candidate
+			msg = path + " removed (default applied)"
+		}
+		if err != nil {
+			return "", err
+		}
+	} else {
+		*co.cfg = candidate
+		msg = path + " removed (restart to apply)"
+	}
+	saved := false
+	savedPath := ""
+	status := "applied"
+	if key.Restart && !liveModelReasoning {
+		status = "deferred"
+	}
+	if !opts.SessionOnly && co.configUnsetter != nil {
+		changed, target, writeErr := co.configUnsetter(
+			path, opts.File, opts.Force,
+		)
+		if writeErr != nil {
+			status = "unsaved"
+			msg += fmt.Sprintf(" (applied; NOT saved: %v)", writeErr)
+		} else if changed {
+			saved, savedPath = true, target
+			msg += fmt.Sprintf(" (saved to %s)", target)
+		} else {
+			msg += " (no file change)"
+		}
+	} else if opts.SessionOnly {
+		msg += " (not saved; session only)"
+	}
+	if co.sessionMetaUpdater != nil {
+		co.sessionMetaUpdater()
+	}
+	apply := "restart"
+	if !key.Restart || liveModelReasoning {
+		apply = "live"
+	}
+	mutation := ConfigMutation{
+		Key: path, OldValue: ConfigAuditValue(key, oldValue),
+		ValueRedacted: "<unset>", Apply: apply, Status: status,
+		Saved: saved, Path: savedPath,
+	}
+	if err := co.emitConfigMutation(mutation); err != nil {
+		return msg, fmt.Errorf("config removed but notification failed: %w", err)
+	}
+	return msg, nil
+}
+
+// SetWithOptions validates, applies, and optionally persists a config value.
+func (co *ConfigOverrider) SetWithOptions(
+	param, value string, opts SetOptions,
+) (msg string, err error) {
+	co.mu.Lock()
+	defer co.mu.Unlock()
+
+	path := param
+	if param == "apikey" {
+		switch co.cfg.Provider {
+		case "openai":
+			path = "openai.api_key"
+		case "openrouter":
+			path = "openrouter.api_key"
+		case "opencode_zen":
+			path = "opencode_zen.api_key"
+		case "ollama":
+			return "", fmt.Errorf(
+				"ollama has no API key; set base URL via config",
+			)
+		default:
+			return "", fmt.Errorf("unknown provider %q", co.cfg.Provider)
+		}
+	}
+	key, ok := config.LookupKey(path)
+	if !ok {
+		return "", fmt.Errorf("unknown config parameter %q - try /help", param)
+	}
+	if opts.YAML && key.Kind != config.KindYAML &&
+		key.Kind != config.KindStringList {
+		return "", fmt.Errorf("--yaml requires a map, object, or list path")
+	}
+	valueBytes, normalized, err := normalizeSetValue(key, value, opts)
+	if err != nil {
+		return "", err
+	}
+	candidate, err := config.SetConfigValue(*co.cfg, path, valueBytes)
+	if err != nil {
+		return "", fmt.Errorf("set %s: %w", path, err)
+	}
+	if err := config.ValidateConfigMutation(candidate, path); err != nil {
+		return "", fmt.Errorf("invalid %s: %w", path, err)
+	}
+	oldValue, _ := config.ConfigValue(*co.cfg, path)
+	liveModelReasoning := isModelReasoningEffortPath(path)
+	var replacement llm.Provider
+	if liveModelReasoning {
+		if co.provider == nil || *co.provider == nil {
+			return "", fmt.Errorf("live provider unavailable")
+		}
+		replacement, err = llm.NewProvider(candidate)
+		if err != nil {
+			return "", fmt.Errorf("cannot apply reasoning effort: %w", err)
+		}
+	}
+	if !opts.SessionOnly && (!key.Secret || opts.SaveSecret) &&
+		co.configWriter != nil && co.configWriteCheck != nil {
+		if err := co.configWriteCheck(
+			path, valueBytes, opts.File, opts.Force,
+		); err != nil && !errors.Is(err, config.ErrConfigWriteUnavailable) {
+			return "", err
+		}
+	}
+
+	if liveModelReasoning {
+		*co.cfg = candidate
+		co.swapProvider(replacement)
+		llm.InvalidateModelInfo(candidate.Model)
+		msg = fmt.Sprintf("%s set (provider reconnecting...)", path)
+	} else if param == "apikey" || !key.Restart {
+		msg, err = co.setLegacy(param, normalized)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		*co.cfg = candidate
+		msg = fmt.Sprintf("%s set (restart to apply)", path)
+	}
+	saved := false
+	savedPath := ""
+	status := "applied"
+	if key.Restart && param != "apikey" && !liveModelReasoning {
+		status = "deferred"
+	}
+	if key.Secret && !opts.SaveSecret {
+		msg += " (not saved; use --save to persist a literal secret)"
+	} else if !opts.SessionOnly && co.configWriter != nil {
+		target, writeErr := co.configWriter(
+			path, valueBytes, key.Secret, opts.File, opts.Force,
+		)
+		if writeErr != nil {
+			status = "unsaved"
+			msg += fmt.Sprintf(" (applied; NOT saved: %v)", writeErr)
+		} else {
+			saved, savedPath = true, target
+			msg += fmt.Sprintf(" (saved to %s)", target)
+		}
+	} else if opts.SessionOnly {
+		msg += " (not saved; session only)"
+	}
+	if co.sessionMetaUpdater != nil {
+		co.sessionMetaUpdater()
+	}
+	newValue, _ := config.ConfigValue(*co.cfg, path)
+	apply := "live"
+	if key.Restart && param != "apikey" && !liveModelReasoning {
+		apply = "restart"
+	}
+	mutation := ConfigMutation{
+		Key: path, OldValue: ConfigAuditValue(key, oldValue),
+		ValueRedacted: ConfigAuditValue(key, newValue), Apply: apply,
+		Status: status, Saved: saved, Path: savedPath,
+	}
+	if err := co.emitConfigMutation(mutation); err != nil {
+		return msg, fmt.Errorf("config changed but notification failed: %w", err)
+	}
+	return msg, nil
+}
+
+// Reports whether path names the picker-supported per-model effort key.
+func isModelReasoningEffortPath(path string) bool {
+	return strings.HasPrefix(path, "models[") &&
+		strings.HasSuffix(path, "].reasoning_effort")
+}
+
+func normalizeSetValue(
+	key config.Key, value string, opts SetOptions,
+) ([]byte, string, error) {
+	return config.EncodeValue(key, value, opts.String)
+}
+
+// ConfigAuditValue returns a bounded, redacted config value for audit.
+func ConfigAuditValue(key config.Key, value any) string {
+	if key.Secret {
+		return "<redacted>"
+	}
+	if value == nil {
+		return "<unset>"
+	}
+	text := fmt.Sprint(value)
+	if key.Kind == config.KindYAML || key.Kind == config.KindStringList ||
+		len(text) > 1024 {
+		data, err := yaml.Marshal(value)
+		if err != nil {
+			data = []byte(text)
+		}
+		digest := sha256.Sum256(data)
+		return fmt.Sprintf("<sha256:%x>", digest)
+	}
+	return text
+}
+
+func (co *ConfigOverrider) emitConfigMutation(
+	mutation ConfigMutation,
+) error {
+	var errs []error
+	if co.configAudit != nil {
+		if err := co.configAudit(mutation); err != nil {
+			errs = append(errs, fmt.Errorf("audit config change: %w", err))
+		}
+	}
+	if co.configEvent != nil {
+		if err := co.configEvent(mutation); err != nil {
+			errs = append(errs, fmt.Errorf("publish config change: %w", err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// setLegacy applies the live function registered for a configuration key.
+func (co *ConfigOverrider) setLegacy(param, value string) (string, error) {
+	applier, ok := liveAppliers[param]
+	if !ok {
+		return "", fmt.Errorf("no live applier registered for %q", param)
+	}
+	return applier(co, value)
 }
 
 // --- Provider & Model setters ---
@@ -230,14 +701,17 @@ func (co *ConfigOverrider) setProvider(value string) (string, error) {
 	if err := config.ValidateProvider(value); err != nil {
 		return "", err
 	}
-	co.cfg.Provider = value
-	newProv, err := llm.NewProvider(*co.cfg)
+
+	// Build before committing so a failed switch leaves cfg intact.
+	cfg := *co.cfg
+	cfg.Provider = value
+	newProv, err := llm.NewProvider(cfg)
 	if err != nil {
 		return "", fmt.Errorf("cannot switch provider: %w", err)
 	}
-	if co.provider != nil {
-		*co.provider = newProv
-	}
+	co.cfg.Provider = value
+	co.swapProvider(newProv)
+
 	return fmt.Sprintf(
 		"provider set to %q (provider reconnecting...)", value,
 	), nil
@@ -274,12 +748,22 @@ func (co *ConfigOverrider) setAPIKey(value string) (string, error) {
 			"cannot reconnect with new key: %w", err,
 		)
 	}
-	if co.provider != nil {
-		*co.provider = newProv
-	}
+	co.swapProvider(newProv)
 	llm.InvalidateModelInfo(co.cfg.Model)
 
 	return "apikey set (provider reconnecting...)", nil
+}
+
+// Applies the stored session ID to rebuilt providers that need it,
+// then publishes the new provider. Caller must hold co.mu.
+func (co *ConfigOverrider) swapProvider(newProv llm.Provider) {
+	if sp, ok := newProv.(llm.SessionProvider); ok &&
+		co.sessionID != "" {
+		sp.SetSessionID(co.sessionID)
+	}
+	if co.provider != nil {
+		*co.provider = newProv
+	}
 }
 
 // --- Agent setters ---
@@ -440,30 +924,15 @@ func (co *ConfigOverrider) setPermissionInteractive(
 
 // --- TUI setters ---
 
-// Sets the fullscreen mode. Note: visual change
-// only takes effect on next program restart (Bubbletea's
-// alt-screen mode is set at program creation via tea.WithAltScreen).
+// Sets the fullscreen mode. The TUI applies the switch immediately via
+// tea.EnterAltScreen/tea.ExitAltScreen.
 func (co *ConfigOverrider) setTUIFullscreen(value string) (string, error) {
 	b, err := parseBool(value)
 	if err != nil {
 		return "", fmt.Errorf("tui.fullscreen: %w", err)
 	}
 	co.cfg.TUI.Fullscreen = b
-	return fmt.Sprintf("tui.fullscreen set to %v (restart to apply)", b), nil
-}
-
-// Sets mouse tracking mode. Note: visual change
-// only takes effect on next program restart (Bubbletea's
-// mouse mode is set at program creation via tea.WithMouseCellMotion).
-func (co *ConfigOverrider) setTUIMouse(value string) (string, error) {
-	b, err := parseBool(value)
-	if err != nil {
-		return "", fmt.Errorf("tui.mouse: %w", err)
-	}
-
-	co.cfg.TUI.Mouse = b
-
-	return fmt.Sprintf("tui.mouse set to %v (restart to apply)", b), nil
+	return fmt.Sprintf("tui.fullscreen set to %v", b), nil
 }
 
 // Sets the theme and triggers the theme applier callback.
@@ -546,23 +1015,6 @@ func (co *ConfigOverrider) setMemoryAutoCapture(value string) (string, error) {
 }
 
 // --- Context setters ---
-
-// Handles all context-related config changes by
-// dispatching to the appropriate handler based on the key.
-func (co *ConfigOverrider) setContext(param, value string) (string, error) {
-	switch param {
-	case "context.mode":
-		return co.setContextMode(value)
-	case "context.enabled":
-		return co.setContextEnabled(value)
-	case "context.threshold":
-		return co.setContextThreshold(value)
-	case "context.offload_to_memory":
-		return co.setContextOffload(value)
-	default:
-		return "", fmt.Errorf("unknown context param %q", param)
-	}
-}
 
 // Validates and sets the context mode, propagating
 // it to the compressor if set.
@@ -677,178 +1129,45 @@ func parseBool(s string) (bool, error) {
 	}
 }
 
-// Returns all parameters that can be set via /set.
+// Returns every registered non-secret config path for /help output.
 func (co *ConfigOverrider) OverrideableParams() []ParamInfo {
-	boolVal := func(v bool) string {
-		if v {
-			return "true"
+	co.mu.RLock()
+	defer co.mu.RUnlock()
+	params := make([]ParamInfo, 0, len(config.Registry()))
+	for _, key := range config.Registry() {
+		if key.Secret {
+			continue
 		}
-		return "false"
-	}
-	strVal := func(v string) string {
-		if v == "" {
-			return "\"\""
+		value := "<complex>"
+		if key.Kind != config.KindYAML && key.Kind != config.KindStringList {
+			if current, err := config.ConfigValue(*co.cfg, key.Path); err == nil {
+				value = fmt.Sprint(current)
+			}
 		}
-		return v
+		typeName := "string"
+		switch key.Kind {
+		case config.KindBool:
+			typeName = "bool"
+		case config.KindInt:
+			typeName = "int"
+		case config.KindFloat:
+			typeName = "float"
+		case config.KindStringList:
+			typeName = "string list"
+		case config.KindYAML:
+			typeName = "YAML"
+		case config.KindEnum:
+			typeName = "enum"
+		}
+		options := "any " + typeName
+		if len(key.Enum) > 0 {
+			options = strings.Join(key.Enum, "|")
+		}
+		params = append(params, ParamInfo{
+			Key: key.Path, CurrentValue: value, ValidOptions: options,
+			Type: typeName, RequiresRestart: key.Restart,
+		})
 	}
-
-	params := []ParamInfo{
-		{
-			Key: "provider", CurrentValue: strVal(co.cfg.Provider),
-			ValidOptions: "ollama|openai|openrouter|opencode_zen",
-			Type:         "string",
-		},
-		{
-			Key: "model", CurrentValue: strVal(co.cfg.Model),
-			ValidOptions: "any string", Type: "string",
-		},
-		{
-			Key:          "agent.default",
-			CurrentValue: strVal(co.cfg.Agent.Default),
-			ValidOptions: "operate|diagnose|chat|code", Type: "string",
-		},
-		{
-			Key: "agent.max_tool_iterations",
-			CurrentValue: fmt.Sprintf(
-				"%d", co.cfg.Agent.MaxToolIterations,
-			),
-			ValidOptions: "1–100", Type: "int",
-		},
-		{
-			Key:          "agent.shell",
-			CurrentValue: strVal(co.cfg.Agent.Shell),
-			ValidOptions: "any shell path", Type: "string",
-		},
-		{
-			Key:          "tools.timeout",
-			CurrentValue: fmt.Sprintf("%d", co.cfg.Tools.Timeout),
-			ValidOptions: "1–3600 (seconds)", Type: "int",
-		},
-		{
-			Key:          "tools.shell.enabled",
-			CurrentValue: boolVal(co.cfg.Tools.Shell.Enabled),
-			ValidOptions: "true|false", Type: "bool",
-		},
-		{
-			Key:          "tools.sudo.enabled",
-			CurrentValue: boolVal(co.cfg.Tools.Sudo.Enabled),
-			ValidOptions: "true|false", Type: "bool",
-		},
-		{
-			Key:          "tools.aws.enabled",
-			CurrentValue: boolVal(co.cfg.Tools.AWS.Enabled),
-			ValidOptions: "true|false", Type: "bool",
-		},
-		{
-			Key:          "permission.shell",
-			CurrentValue: co.cfg.Permission.Shell,
-			ValidOptions: "allow|ask|deny", Type: "string",
-		},
-		{
-			Key:          "permission.ssh",
-			CurrentValue: co.cfg.Permission.SSH,
-			ValidOptions: "allow|ask|deny", Type: "string",
-		},
-		{
-			Key:          "permission.sudo",
-			CurrentValue: co.cfg.Permission.Sudo,
-			ValidOptions: "allow|ask|deny", Type: "string",
-		},
-		{
-			Key:          "permission.aws",
-			CurrentValue: co.cfg.Permission.AWS,
-			ValidOptions: "allow|ask|deny", Type: "string",
-		},
-		{
-			Key:          "permission.find",
-			CurrentValue: co.cfg.Permission.Find,
-			ValidOptions: "allow|ask|deny", Type: "string",
-		},
-		{
-			Key:          "permission.file_read",
-			CurrentValue: co.cfg.Permission.FileRead,
-			ValidOptions: "allow|ask|deny", Type: "string",
-		},
-		{
-			Key:          "permission.file_edit",
-			CurrentValue: co.cfg.Permission.FileEdit,
-			ValidOptions: "allow|ask|deny", Type: "string",
-		},
-		{
-			Key:          "permission.file_write",
-			CurrentValue: co.cfg.Permission.FileWrite,
-			ValidOptions: "allow|ask|deny", Type: "string",
-		},
-		{
-			Key:          "permission.grep",
-			CurrentValue: co.cfg.Permission.Grep,
-			ValidOptions: "allow|ask|deny", Type: "string",
-		},
-		{
-			Key:          "permission.interactive",
-			CurrentValue: boolVal(co.cfg.Permission.Interactive),
-			ValidOptions: "true|false", Type: "bool",
-		},
-		{
-			Key:          "tui.fullscreen",
-			CurrentValue: boolVal(co.cfg.TUI.Fullscreen),
-			ValidOptions: "true|false", Type: "bool",
-		},
-		{
-			Key:          "tui.mouse",
-			CurrentValue: boolVal(co.cfg.TUI.Mouse),
-			ValidOptions: "true|false", Type: "bool",
-		},
-		{
-			Key:          "tui.theme",
-			CurrentValue: strVal(co.cfg.TUI.Theme),
-			ValidOptions: "any theme name", Type: "string",
-		},
-		{
-			Key:          "tui.glamour.enabled",
-			CurrentValue: boolVal(co.cfg.TUI.Glamour.Enabled),
-			ValidOptions: "true|false", Type: "bool",
-		},
-		{
-			Key:          "tui.logging.default_level",
-			CurrentValue: strVal(co.cfg.TUI.Logging.DefaultLevel),
-			ValidOptions: "debug|info|warn|error", Type: "string",
-		},
-		{
-			Key:          "tui.logging.enabled",
-			CurrentValue: boolVal(co.cfg.TUI.Logging.Enabled),
-			ValidOptions: "true|false", Type: "bool",
-		},
-		{
-			Key:          "memory.auto_capture",
-			CurrentValue: boolVal(co.cfg.Memory.AutoCapture),
-			ValidOptions: "true|false", Type: "bool",
-		},
-		{
-			Key:          "context.mode",
-			CurrentValue: strVal(co.cfg.Context.Mode),
-			ValidOptions: "auto|aggressive|conservative|off",
-			Type:         "string",
-		},
-		{
-			Key:          "context.enabled",
-			CurrentValue: boolVal(co.cfg.Context.Enabled),
-			ValidOptions: "true|false", Type: "bool",
-		},
-		{
-			Key: "context.threshold",
-			CurrentValue: fmt.Sprintf(
-				"%.1f", co.cfg.Context.Threshold,
-			),
-			ValidOptions: "0.0–1.0", Type: "float",
-		},
-		{
-			Key:          "context.offload_to_memory",
-			CurrentValue: boolVal(co.cfg.Context.OffloadToMemory),
-			ValidOptions: "true|false", Type: "bool",
-		},
-	}
-
 	return params
 }
 
@@ -865,5 +1184,7 @@ func (co *ConfigOverrider) Provider() llm.Provider {
 
 // Returns a copy of the current config.
 func (co *ConfigOverrider) Config() config.Config {
+	co.mu.RLock()
+	defer co.mu.RUnlock()
 	return *co.cfg
 }

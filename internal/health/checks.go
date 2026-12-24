@@ -20,6 +20,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"shmorby/internal/ledger"
+	"shmorby/internal/secret"
 	"shmorby/internal/xdg"
 )
 
@@ -74,6 +75,23 @@ type ProviderInfo struct {
 	// ConfigFilePath is the path to the loaded config file (empty if
 	// defaults only).
 	ConfigFilePath string
+
+	// These callbacks keep schema checks outside health to avoid an
+	// import cycle with the config package.
+	ConfigValidator     func(string) error
+	ConfigMissingFields func(string) ([]string, error)
+
+	// Sudo holds configured authentication settings for the sudo
+	// preflight. No credential is validated.
+	Sudo SudoInfo
+}
+
+// SudoInfo describes the configured sudo credential source.
+type SudoInfo struct {
+	Auth         string
+	PasswordFile string
+	Askpass      string
+	Interactive  bool
 }
 
 // RunAll executes every preflight and returns results in stable order.
@@ -95,7 +113,7 @@ func RunAll(
 			return CheckLocalExec(c, exe)
 		},
 		func(c context.Context) Result {
-			return CheckSudo(c, exe)
+			return CheckSudoWithConfig(c, exe, cfg.Sudo)
 		},
 		func(c context.Context) Result {
 			return CheckSSH(c, exe)
@@ -193,6 +211,110 @@ func CheckSudo(ctx context.Context, exe Executor) Result {
 	}
 
 	return resultFrom("sudo", start, err, "sudo -n true")
+}
+
+// CheckSudoWithConfig reports sudo readiness for the configured auth
+// mode without validating credentials or prompting.
+func CheckSudoWithConfig(
+	ctx context.Context, exe Executor, info SudoInfo,
+) Result {
+	mode := strings.ToLower(strings.TrimSpace(info.Auth))
+	if mode == "" || mode == "passwordless" {
+		return CheckSudo(ctx, exe)
+	}
+
+	switch mode {
+	case "prompt", "file", "askpass":
+	default:
+		return Result{
+			Name: "sudo", Status: "degraded",
+			Details: fmt.Sprintf(
+				"invalid sudo auth mode %q", info.Auth,
+			),
+		}
+	}
+
+	start := time.Now()
+	out, err := exe.Run(ctx, "sudo", "-n", "true")
+	if err == nil {
+		return Result{
+			Name:     "sudo",
+			Status:   "ok",
+			Duration: time.Since(start),
+			Details: "sudo -n succeeded (passwordless or cached " +
+				"timestamp)",
+		}
+	}
+
+	kind := secret.ClassifySudoFailure(out, err)
+	if kind != secret.FailureNeedsPassword {
+		err = fmt.Errorf("%w: %s", err,
+			strings.TrimSpace(string(out)))
+
+		return resultFrom("sudo", start, err, "")
+	}
+
+	switch mode {
+	case "prompt":
+		if info.Interactive {
+			return Result{
+				Name: "sudo", Status: "ok",
+				Duration: time.Since(start),
+				Details: "sudo password prompt available " +
+					"(not validated)",
+			}
+		}
+
+		return Result{
+			Name: "sudo", Status: "degraded",
+			Duration: time.Since(start),
+			Details: "sudo requires a password; use file or " +
+				"askpass for non-interactive use",
+			Err: err,
+		}
+	case "file":
+		if err := secret.ValidatePasswordFile(
+			info.PasswordFile,
+		); err != nil {
+			return Result{
+				Name: "sudo", Status: "degraded",
+				Duration: time.Since(start),
+				Details:  err.Error(),
+				Err:      err,
+			}
+		}
+
+		return Result{
+			Name: "sudo", Status: "ok",
+			Duration: time.Since(start),
+			Details: "sudo password file configured " +
+				"(not validated)",
+		}
+	case "askpass":
+		if _, err := secret.ValidateAskpass(
+			info.Askpass,
+		); err != nil {
+			return Result{
+				Name: "sudo", Status: "degraded",
+				Duration: time.Since(start),
+				Details:  err.Error(),
+				Err:      err,
+			}
+		}
+
+		return Result{
+			Name: "sudo", Status: "ok",
+			Duration: time.Since(start),
+			Details: "sudo askpass helper configured " +
+				"(not validated)",
+		}
+	}
+
+	return Result{
+		Name: "sudo", Status: "degraded",
+		Duration: time.Since(start),
+		Details:  "invalid sudo auth mode",
+	}
 }
 
 // CheckSSH verifies the ssh client exists and is callable.
@@ -735,8 +857,7 @@ func CheckAuditSQLite(ctx context.Context, cfg ProviderInfo) Result {
 	}
 }
 
-// CheckConfig verifies the config file parses without errors and
-// required fields are present. Reports the config file path.
+// CheckConfig validates the config file and reports missing required fields.
 // Skips (ok) when no config file path is configured.
 func CheckConfig(ctx context.Context, cfg ProviderInfo) Result {
 	start := time.Now()
@@ -764,40 +885,63 @@ func CheckConfig(ctx context.Context, cfg ProviderInfo) Result {
 		return resultFrom("config", start, err, "read config")
 	}
 
-	// Parse YAML into a generic map for field checks.
 	var doc map[string]any
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		return resultFrom("config", start, err, "parse YAML")
 	}
 
-	// Check required fields. Provider is required for the
-	// agent to function; model may be set via CLI flags so
-	// it is tracked separately as informational-only.
 	var degradedWarnings []string
 	var infoWarnings []string
 
-	if _, ok := doc["provider"]; !ok {
-		degradedWarnings = append(degradedWarnings, "missing provider")
-	}
 	if _, ok := doc["model"]; !ok {
 		infoWarnings = append(infoWarnings, "model not set (may use CLI flag)")
 	}
 
-	// Validate provider value if present.
-	if p, ok := doc["provider"].(string); ok {
-		switch p {
-		case "ollama", "openai", "openrouter", "opencode_zen":
-			// valid
-		default:
-			degradedWarnings = append(degradedWarnings,
-				fmt.Sprintf("unknown provider %q", p))
+	// Intrinsic checks keep CheckConfig useful without callbacks.
+	if cfg.ConfigValidator == nil {
+		if _, ok := doc["provider"]; !ok {
+			degradedWarnings = append(
+				degradedWarnings, "missing provider",
+			)
+		} else if p, ok := doc["provider"].(string); ok {
+			switch p {
+			case "ollama", "openai", "openrouter", "opencode_zen":
+			default:
+				degradedWarnings = append(degradedWarnings,
+					fmt.Sprintf("unknown provider %q", p))
+			}
 		}
 	}
 
-	// Surface informational warnings in Details even on ok.
+	if cfg.ConfigValidator != nil {
+		if err := cfg.ConfigValidator(path); err != nil {
+			degradedWarnings = append(
+				degradedWarnings, flattenConfigError(err),
+			)
+		}
+	}
+
+	if cfg.ConfigMissingFields != nil {
+		missing, err := cfg.ConfigMissingFields(path)
+		if err != nil {
+			infoWarnings = append(infoWarnings, fmt.Sprintf(
+				"missing field check failed: %v",
+				flattenConfigError(err),
+			))
+		} else if len(missing) > 0 {
+			infoWarnings = append(infoWarnings, fmt.Sprintf(
+				"missing config fields: %s; run `shmorby config migrate --file %q`",
+				strings.Join(missing, ", "), path,
+			))
+		}
+	}
+
 	details := path
+	if len(degradedWarnings) > 0 {
+		details += ": " + strings.Join(degradedWarnings, "; ")
+	}
 	if len(infoWarnings) > 0 {
-		details += " (" + strings.Join(infoWarnings, ", ") + ")"
+		details += " (" + strings.Join(infoWarnings, "; ") + ")"
 	}
 
 	if len(degradedWarnings) > 0 {
@@ -805,7 +949,7 @@ func CheckConfig(ctx context.Context, cfg ProviderInfo) Result {
 			Name:     "config",
 			Status:   "degraded",
 			Duration: time.Since(start),
-			Details:  fmt.Sprintf("%s: %s", path, strings.Join(degradedWarnings, "; ")),
+			Details:  details,
 			Err: fmt.Errorf(
 				"config issues: %s", strings.Join(degradedWarnings, "; ")),
 		}
@@ -817,6 +961,26 @@ func CheckConfig(ctx context.Context, cfg ProviderInfo) Result {
 		Duration: time.Since(start),
 		Details:  details,
 	}
+}
+
+// Flattens multi-line validation errors into one table-safe line.
+func flattenConfigError(err error) string {
+	lines := strings.Split(err.Error(), "\n")
+	parts := make([]string, 0, len(lines))
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		line = strings.TrimPrefix(line, "- ")
+		if line != "" {
+			parts = append(parts, line)
+		}
+	}
+
+	if len(parts) > 1 && strings.HasSuffix(parts[0], ":") {
+		return strings.TrimSuffix(parts[0], ":") + ": " +
+			strings.Join(parts[1:], "; ")
+	}
+
+	return strings.Join(parts, "; ")
 }
 
 // CheckXDG verifies the XDG data and config directories exist and are

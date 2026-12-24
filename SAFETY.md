@@ -25,11 +25,20 @@ interactive `shmorby` process against one local data directory.
   stops the agent loop.
 - The LLM provider is external. Conversation text, tool output after
   redaction, and images are sent to that provider.
+- Egress is not limited to the provider. The `websearch` and
+  `webfetch` tools contact third-party services, and a remote MCP
+  server (`mcp.servers[].url`) is an HTTP endpoint chosen by
+  configuration. Nothing listens on a socket.
+- A local MCP server (`mcp.servers[].command`) is a subprocess started
+  by shmorby. It inherits the parent environment plus the configured
+  `env`, so any credential exported in shmorby's environment is
+  readable by that third-party process.
 - SQLite provides concurrent readers and a single writer through WAL
-  and a busy timeout. A second agent instance and mutating CLI
-  commands are not coordinated with a live agent; two processes
-  resuming the same session are last-writer-wins per message
-  sequence.
+  and a busy timeout. A second agent instance and mutating database CLI
+  commands are not coordinated with a live agent; two processes resuming
+  the same session are last-writer-wins per message sequence.
+- Runtime YAML config writes use a sibling OS lock and a same-key stale
+  edit guard. They do not coordinate unrelated session or database state.
 - The ledger CLI is the exception: it takes an OS file lock around
   each read-modify-write. That lock does not cover sessions, audit,
   or executions.
@@ -71,6 +80,10 @@ follow the XDG data directory.
 - Ledger (`ledger.json.age` plus `ledger.key`): encrypted at rest,
   written atomically, and protected by a file lock.
 - Configuration YAML: may contain provider API keys in plaintext.
+  Runtime writes are surgical and atomic; ordinary file modes are
+  preserved, while a file receiving a literal secret is tightened to
+  `0600`. Newly created config directories use `0700`. YAML is not
+  encrypted.
 - `shmorby.log`: diagnostic only, not a complete audit record.
 
 ### Process-only state
@@ -210,6 +223,68 @@ Edge cases:
   TUI/REPL prompt path remains interactive. Do not rely on it as a
   non-interactive approval policy.
 
+### Permission levels and presets
+
+Every tool is assigned a level of `allow`, `ask`, or `deny`. The
+defaults are `allow` for `find`, `grep`, and `file_read`, and `ask`
+for `shell`, `ssh`, `sudo`, `aws`, `mcp`, `task`, `file_edit`, and
+`file_write`. `permission.rules` and the named `permission.presets`
+adjust them per command pattern; rules take precedence over presets,
+and an unknown preset name is ignored. A preset that is not listed
+has no effect. Rules and presets apply only to the tools that take a
+command — `shell`, `ssh`, `sudo`, and `aws` — because matching is
+against command text.
+`find`, `file_read`, `file_write`, `file_edit`, `grep`, `task`, and
+MCP tools use their tool-level value alone. Levels are cooperative
+configuration, not a sandbox.
+
+### Mode restrictions and the diagnose blocklist
+
+The agent mode narrows the tool set before the model is told about it:
+
+- `operate` — every enabled tool.
+- `diagnose` — `shell`, `ssh`, `sudo`, `aws`, `websearch`, `webfetch`,
+  `ledger_get`.
+- `chat` — `websearch`, `webfetch`.
+- `code` — the file and search tools, `shell`, `task`, and the web
+  tools.
+
+In `diagnose` mode, `shell`, `ssh`, and `sudo` commands are also
+matched against a blocklist before execution. It rejects mutating
+verbs (`rm`, `mv`, `dd`, `mkfs`), package install and removal,
+`systemctl` mutations, redirects into `/etc/`, `eval`, command
+substitution, `xargs` with a mutating verb, `chmod`/`chown` and `tee`
+against `/etc`, `/var`, `/usr`, `/boot`, `/root`, or `/home`, and
+`curl`/`wget` piped to a shell. A rejected command is returned to the
+model as an error and is never executed.
+
+Known gaps in that blocklist:
+
+- `aws` calls are not verb-filtered. `aws ec2 terminate-instances` is
+  denied only when the `aws` preset is applied.
+- Interpreter one-liners (`python -c`, `ruby -e`, `perl -e`) are not
+  inspected.
+- `kubectl delete`, `docker rm`, `find -exec`, `find -delete`,
+  `sed -i` on sensitive paths, `kill`, `killall`, `useradd`, and
+  `userdel` are not matched.
+- The check is a regex over the command text. It cannot verify what an
+  allowed command actually does, and any encoding or path the pattern
+  does not model may pass through.
+
+### File-tool path confinement
+
+`file_read`, `file_write`, `file_edit`, `grep`, and `find` resolve
+paths against the project root, which is `code.workdir` when set and
+the launch directory otherwise. Symlinks are evaluated, and a path
+that resolves outside the root is rejected unless it matches an
+`code.allowed_patterns` entry. Directories named `.git/`, `vendor/`,
+`node_modules/`, `.idea/`, and `.vscode/` are rejected at any depth.
+
+The confinement applies only to those file and search tools. `shell`,
+`ssh`, `sudo`, and `aws` accept any path the invoking user can reach.
+It also does not stop a permitted command from reading or writing
+outside the root.
+
 ## 6. Execution and cancellation guarantees
 
 An execution is created before permission evaluation and can be in
@@ -297,6 +372,21 @@ approval and execution lifecycle events, and subagent records.
 `audit.enabled: false` disables audit entirely. It is rejected at
 startup when delivery is `required`.
 
+### Tool-run coverage
+
+Permission decisions, approval and execution lifecycle events, and
+subagent records are written for every tool call. A tool-run record,
+which carries the redacted args and the output hashes, is written only
+by the tools that capture command output: `shell`, `ssh`, `sudo`,
+`aws`, `ledger_get`, `ledger_set`, `websearch`, and `webfetch`.
+
+No tool-run record is written for `file_read`, `file_write`,
+`file_edit`, `grep`, `find`, `task`, or a tool adapted from an MCP
+server. Those calls still produce permission and execution records and
+still appear in session history, but `audit.db` holds no per-call
+command or output hash for them. Do not rely on the audit database to
+reconstruct which files were read or written.
+
 ### Hash chain
 
 Each chained record has a monotonic sequence, a canonical JSON
@@ -368,12 +458,25 @@ removed.
   rest.
 - **Clipboard images:** not redacted. Pixels are sent and stored
   verbatim.
-- **Config files and provider API keys:** not redacted. Plain YAML;
-  protect file permissions.
+- **MCP tool results:** redacted on the way back to the model, the same
+  as any other tool output. Embedded images and audio are replaced by
+  a size placeholder, so their bytes are not sent to the provider.
+  Tool descriptions and input schemas come from the MCP server and are
+  passed to the model as untrusted text.
+- **Config files and provider API keys:** not redacted at rest. YAML is
+  plaintext; protect file permissions. `/help` omits secret keys,
+  `config get` returns only `<set>`/`<unset>` for them, and `/set` does
+  not echo secret values. Persisting a literal secret from `/set` requires
+  `--save`; `shmorby config set` is an explicit save operation.
+- **Config audit and update events:** secret values are always redacted.
+  YAML values and non-secret values longer than 1 KiB are represented by
+  a SHA-256 digest. The YAML file itself remains plaintext.
 - **Shmorby logs:** not guaranteed. Do not treat them as a
   secret-free record.
 - **Provider requests:** conversation and raw images. Redaction only
-  applies to tool output returned to the model.
+  applies to tool output returned to the model. OpenAI Responses
+  requests set `store: false`; Chat Completions has no equivalent flag,
+  so provider-side retention still follows the provider's policy.
 
 Other limits:
 
@@ -388,6 +491,46 @@ Other limits:
   images, logs, and configuration are not.
 - Redaction does not protect the live terminal, screen recordings,
   shell history, or process memory.
+
+### Sudo credentials
+
+Sudo authentication is opt-in via `tools.sudo.auth`. The default is
+`passwordless` (`sudo -n`), unchanged from earlier releases. Password
+modes are `prompt`, `file`, and `askpass`.
+
+- **Never exposed:** a password is never placed in tool arguments, the
+  model context, slog records, audit entries, lifecycle or backend
+  events, session/memory/ledger stores, argv, or the child
+  environment. The only exception is the transient stdin pipe used by
+  `sudo -S` for validation or the one-shot fallback.
+- **Prompt:** the TUI/REPL asks over an out-of-band masked channel.
+  The model cannot see or supply the response. Headless and piped
+  REPLs fail closed instead of reading shared stdin.
+- **File:** must be a regular non-symlink file owned by the current
+  user with no group/other permission bits (0600 or 0400), at most
+  4 KiB, no NUL bytes. One trailing newline is stripped. Prefer a
+  dedicated password file over a shell profile.
+- **Askpass:** the helper is trusted code running as the user. It must
+  be an absolute regular executable, not writable by group or other,
+  owned by the user or root. The password never enters the Shmorby
+  process; this is the strongest mode. Shmorby does not shell-
+  interpolate the path.
+- **Timestamps:** Shmorby runs `sudo -v` once, then commands use
+  `sudo -n`, relying on sudo's timestamp cache. One direct `-S`/`-A`
+  fallback covers an expiry race and never loops. The password is not
+  cached by Shmorby.
+- **Retries:** authentication failures fail closed with no retry. After
+  three consecutive rejections, further attempts are refused for 60
+  seconds; the counter is in memory only.
+- **Memory:** credentials use `[]byte` and are zeroed immediately after
+  the child returns. UI widget strings cannot be reliably zeroed; the
+  widget is cleared after submit as a best-effort measure. Swap and
+  core dumps are outside Shmorby's control; use encrypted swap and
+  disable core dumps if that matters.
+- **Not protected:** root, same-user ptrace/process-memory readers, a
+  compromised TUI/REPL binary, malicious askpass helpers, compromised
+  password files, and a compromised sudo binary. Password
+  authentication does not change sudoers authorization.
 
 ## 9. Why client/server is deferred
 
@@ -476,6 +619,10 @@ Current:
 - Startup and CLI reconciliation of orphans; opt-in kill
 - Best-effort audit by default, required mode available
 - Best-effort redaction with local filesystem permissions
+- Per-tool permission levels, presets, and mode-based tool filtering
+- Diagnose-mode command blocklist with documented gaps
+- Project-root confinement for the file and search tools
+- MCP tools over a stdio subprocess or streamable HTTP, default `ask`
 
 Planned or under consideration:
 
@@ -498,4 +645,12 @@ Planned or under consideration:
 - `internal/audit/store.go` — hash chain and verification
 - `internal/redact/redact.go` — redaction patterns and boundaries
 - `internal/exec/exec.go` — process-group isolation
+- `internal/tools/permission.go` — permission levels and rule matching
+- `internal/tools/presets.go` — built-in permission presets
+- `internal/tools/diagnose.go` — diagnose-mode command blocklist
+- `internal/tools/pathsafety.go` — project-root confinement
+- `internal/tools/mcp.go` — MCP server transports and lifecycle
+- `internal/tools/mcptool.go` — MCP tool adaptation and content rendering
+- `internal/tools/sudo_auth.go` — sudo authentication modes
+- `internal/secret/file.go` — password file validation
 - `internal/backend` — in-process event contract

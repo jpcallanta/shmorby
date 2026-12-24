@@ -18,9 +18,10 @@ import (
 	"shmorby/internal/execution"
 	"shmorby/internal/llm"
 	"shmorby/internal/memory"
+	"shmorby/internal/secret"
 	"shmorby/internal/session"
 	"shmorby/internal/tools"
-	"shmorby/internal/xuuid"
+	"shmorby/internal/util"
 )
 
 var (
@@ -242,7 +243,7 @@ func (b *InProcess) SubmitInput(
 		return "", err
 	}
 	if input.ID == "" {
-		id, idErr := xuuid.New()
+		id, idErr := util.NewUUID()
 		if idErr != nil {
 			return "", fmt.Errorf("generate input ID: %w", idErr)
 		}
@@ -266,6 +267,7 @@ func (b *InProcess) SubmitInput(
 	}()
 	turnCtx = agent.WithInputID(turnCtx, inputID)
 	turnCtx = tools.WithSessionID(turnCtx, sessionID)
+	turnCtx = secret.WithHandler(turnCtx, input.SecretHandler)
 
 	if err := b.publish(backend.Event{
 		Type:      backend.EventInputAccepted,
@@ -410,14 +412,17 @@ func (b *InProcess) SubmitInput(
 		})
 	}
 	if runErr != nil {
+		eventType := backend.EventInputFailed
 		if errors.Is(runErr, context.Canceled) || turnCtx.Err() != nil {
-			_ = b.publish(backend.Event{
-				Type:      backend.EventInputCancelled,
-				SessionID: sessionID,
-				InputID:   inputID,
-				Data:      mustJSON(map[string]string{"error": runErr.Error()}),
-			})
+			eventType = backend.EventInputCancelled
 		}
+		_ = b.publish(backend.Event{
+			Type:      eventType,
+			SessionID: sessionID,
+			InputID:   inputID,
+			Data:      mustJSON(map[string]string{"error": runErr.Error()}),
+		})
+
 		return input.ID, runErr
 	}
 
@@ -604,6 +609,16 @@ func (b *InProcess) Subscribe(
 	filter backend.EventFilter,
 ) (<-chan backend.Event, error) {
 	return b.hub.Subscribe(ctx, filter)
+}
+
+// Publishes a config.updated event for the active session.
+func (b *InProcess) PublishConfigUpdated(
+	sessionID string, data []byte,
+) error {
+	return b.publish(backend.Event{
+		Type: backend.EventConfigUpdated, SessionID: sessionID,
+		Data: json.RawMessage(data),
+	})
 }
 
 // Returns events discarded for slow subscribers.

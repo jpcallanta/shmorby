@@ -3,14 +3,15 @@ package config
 import (
 	"fmt"
 	"path/filepath"
+	"runtime"
+	"strings"
 
-	"shmorby/internal/tools"
 	"shmorby/internal/xdg"
 )
 
 // MCPConfig holds MCP server configurations.
 type MCPConfig struct {
-	Servers map[string]tools.MCPServerConfig `yaml:"servers"`
+	Servers map[string]MCPServerConfig `yaml:"servers"`
 }
 
 // Config holds application configuration.
@@ -26,20 +27,26 @@ type Config struct {
 	} `yaml:"ollama"`
 
 	OpenRouter struct {
+		API    string `yaml:"api"`
 		APIKey string `yaml:"api_key"`
 	} `yaml:"openrouter"`
 
 	OpencodeZen struct {
+		API     string `yaml:"api"`
 		APIKey  string `yaml:"api_key"`
 		BaseURL string `yaml:"base_url"`
 	} `yaml:"opencode_zen"`
 
 	OpenAI struct {
-		APIKey       string `yaml:"api_key"`
-		APIKeyEnv    string `yaml:"api_key_env"`
-		BaseURL      string `yaml:"base_url"`
-		Organization string `yaml:"organization"`
-		Timeout      int    `yaml:"timeout"`
+		API             string `yaml:"api"`
+		APIKey          string `yaml:"api_key"`
+		APIKeyEnv       string `yaml:"api_key_env"`
+		BaseURL         string `yaml:"base_url"`
+		Platform        string `yaml:"platform"`
+		Auth            string `yaml:"auth"`
+		Organization    string `yaml:"organization"`
+		ReasoningEffort string `yaml:"reasoning_effort"`
+		Timeout         int    `yaml:"timeout"`
 	} `yaml:"openai"`
 
 	Scope struct {
@@ -63,7 +70,10 @@ type Config struct {
 			Enabled bool `yaml:"enabled"`
 		} `yaml:"shell"`
 		Sudo struct {
-			Enabled bool `yaml:"enabled"`
+			Enabled      bool   `yaml:"enabled"`
+			Auth         string `yaml:"auth"`
+			PasswordFile string `yaml:"password_file"`
+			Askpass      string `yaml:"askpass"`
 		} `yaml:"sudo"`
 		AWS struct {
 			Enabled bool `yaml:"enabled"`
@@ -80,20 +90,20 @@ type Config struct {
 	} `yaml:"tools"`
 
 	Permission struct {
-		Shell       string                 `yaml:"shell"`
-		SSH         string                 `yaml:"ssh"`
-		Sudo        string                 `yaml:"sudo"`
-		AWS         string                 `yaml:"aws"`
-		MCP         string                 `yaml:"mcp"`
-		Task        string                 `yaml:"task"`
-		Find        string                 `yaml:"find"`
-		FileRead    string                 `yaml:"file_read"`
-		FileEdit    string                 `yaml:"file_edit"`
-		FileWrite   string                 `yaml:"file_write"`
-		Grep        string                 `yaml:"grep"`
-		Interactive bool                   `yaml:"interactive"`
-		Presets     []string               `yaml:"presets"`
-		Rules       []tools.PermissionRule `yaml:"rules"`
+		Shell       string           `yaml:"shell"`
+		SSH         string           `yaml:"ssh"`
+		Sudo        string           `yaml:"sudo"`
+		AWS         string           `yaml:"aws"`
+		MCP         string           `yaml:"mcp"`
+		Task        string           `yaml:"task"`
+		Find        string           `yaml:"find"`
+		FileRead    string           `yaml:"file_read"`
+		FileEdit    string           `yaml:"file_edit"`
+		FileWrite   string           `yaml:"file_write"`
+		Grep        string           `yaml:"grep"`
+		Interactive bool             `yaml:"interactive"`
+		Presets     []string         `yaml:"presets"`
+		Rules       []PermissionRule `yaml:"rules"`
 	} `yaml:"permission"`
 
 	Models map[string]ModelOverride `yaml:"models"`
@@ -157,6 +167,8 @@ type Config struct {
 type ModelOverride struct {
 	ContextWindow   int    `yaml:"context_window"`
 	MaxOutputTokens int    `yaml:"max_output_tokens"`
+	ReasoningEffort string `yaml:"reasoning_effort"`
+	API             string `yaml:"api"`
 	TokenizerModel  string `yaml:"tokenizer_model"`
 	// SupportsVision is a pointer so unset (nil) is distinct from
 	// an explicit true/false; overrides win over the vision
@@ -235,7 +247,8 @@ func DefaultConfig() Config {
 	return defaultConfig()
 }
 
-// defaultConfig returns a Config populated with standard defaults including xdg-based paths.
+// defaultConfig returns a Config populated with standard defaults,
+// including xdg-based paths.
 func defaultConfig() Config {
 	cfg := Config{
 		Provider: "ollama",
@@ -243,6 +256,9 @@ func defaultConfig() Config {
 	cfg.Ollama.BaseURL = "http://127.0.0.1:11434"
 	cfg.OpencodeZen.BaseURL = "https://opencode.ai/zen"
 
+	cfg.OpenRouter.API = "auto"
+	cfg.OpencodeZen.API = "auto"
+	cfg.OpenAI.API = "auto"
 	cfg.OpenAI.Timeout = 120
 
 	cfg.Agent.Default = "operate"
@@ -252,6 +268,7 @@ func defaultConfig() Config {
 	cfg.Tools.Timeout = 120
 	cfg.Tools.Shell.Enabled = true
 	cfg.Tools.Sudo.Enabled = false
+	cfg.Tools.Sudo.Auth = "passwordless"
 	cfg.Tools.AWS.Enabled = false
 	cfg.Tools.WebSearch.Enabled = false
 	cfg.Tools.WebSearch.Engine = "searxng"
@@ -324,6 +341,69 @@ func defaultConfig() Config {
 	return cfg
 }
 
+const (
+	// OpenAIPlatformOpenAI selects the OpenAI endpoint preset.
+	OpenAIPlatformOpenAI = "openai"
+	// OpenAIPlatformAzure selects the Azure OpenAI v1 preset.
+	OpenAIPlatformAzure = "azure"
+)
+
+const (
+	// OpenAIAuthBearer sends Authorization: Bearer credentials.
+	OpenAIAuthBearer = "bearer"
+	// OpenAIAuthAPIKey sends the Azure api-key header.
+	OpenAIAuthAPIKey = "api_key"
+)
+
+// ValidateOpenAIPlatform checks the OpenAI platform preset and its
+// required endpoint.
+func ValidateOpenAIPlatform(platform, baseURL string) error {
+	switch platform {
+	case "", OpenAIPlatformOpenAI:
+
+		return nil
+	case OpenAIPlatformAzure:
+		if baseURL == "" {
+
+			return fmt.Errorf(
+				"openai.base_url is required for the azure platform",
+			)
+		}
+
+		return nil
+	default:
+
+		return fmt.Errorf(
+			"openai.platform must be openai or azure; got %q",
+			platform,
+		)
+	}
+}
+
+// ValidateOpenAIAuth checks the OpenAI auth mode for the platform.
+func ValidateOpenAIAuth(platform, auth string) error {
+	switch auth {
+	case "", OpenAIAuthBearer:
+
+		return nil
+	case OpenAIAuthAPIKey:
+		if platform != OpenAIPlatformAzure {
+
+			return fmt.Errorf(
+				"openai.auth api_key requires the azure platform",
+			)
+		}
+
+		return nil
+	default:
+
+		return fmt.Errorf(
+			"openai.auth must be bearer or api_key; got %q",
+			auth,
+		)
+	}
+}
+
 // ValidateProvider returns an error if provider is not a known value.
 func ValidateProvider(provider string) error {
 	switch provider {
@@ -359,6 +439,106 @@ func ValidatePermissionLevel(field, level string) error {
 			field, level,
 		)
 	}
+}
+
+// ValidateSudoAuthMode validates the authentication mode name.
+func ValidateSudoAuthMode(mode string) error {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "" {
+		mode = "passwordless"
+	}
+
+	switch mode {
+	case "passwordless", "prompt", "file", "askpass":
+		return nil
+	default:
+		return fmt.Errorf(
+			"invalid auth %q (want passwordless|prompt|file|askpass)",
+			mode,
+		)
+	}
+}
+
+// ValidateSudoAuth validates one sudo authentication value. field
+// must be tools.sudo.auth, tools.sudo.password_file, or
+// tools.sudo.askpass.
+func ValidateSudoAuth(field, value string) error {
+	switch field {
+	case "tools.sudo.auth":
+		return ValidateSudoAuthMode(value)
+	case "tools.sudo.password_file":
+		return validateSudoPasswordFile(value)
+	case "tools.sudo.askpass":
+		return validateSudoAskpass(value)
+	default:
+		return fmt.Errorf("%s: unknown sudo field", field)
+	}
+}
+
+// validateSudoPasswordFile checks the configured password file path.
+func validateSudoPasswordFile(passwordFile string) error {
+	if strings.ContainsRune(passwordFile, 0) {
+		return fmt.Errorf("password_file contains NUL")
+	}
+	if passwordFile != "" && !filepath.IsAbs(passwordFile) &&
+		!strings.HasPrefix(passwordFile, "~/") {
+		return fmt.Errorf(
+			"password_file must be absolute or start with ~/: %s",
+			passwordFile,
+		)
+	}
+
+	return nil
+}
+
+// validateSudoAskpass checks the configured helper path.
+func validateSudoAskpass(askpass string) error {
+	if strings.ContainsRune(askpass, 0) {
+		return fmt.Errorf("askpass contains NUL")
+	}
+	if askpass != "" && !filepath.IsAbs(askpass) {
+		return fmt.Errorf(
+			"askpass must be an absolute path: %s", askpass,
+		)
+	}
+
+	return nil
+}
+
+// ValidateSudoAuthConfig validates sudo authentication mode, source
+// fields, and platform support.
+func ValidateSudoAuthConfig(mode, passwordFile, askpass string,
+	enabled bool,
+) error {
+	if err := ValidateSudoAuthMode(mode); err != nil {
+		return err
+	}
+
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "" {
+		mode = "passwordless"
+	}
+
+	if mode == "file" && passwordFile == "" {
+		return fmt.Errorf(
+			"password_file is required for auth: file",
+		)
+	}
+	if err := validateSudoPasswordFile(passwordFile); err != nil {
+		return err
+	}
+	if err := validateSudoAskpass(askpass); err != nil {
+		return err
+	}
+
+	if runtime.GOOS == "windows" && enabled &&
+		mode != "passwordless" {
+		return fmt.Errorf(
+			"auth %q is not supported on Windows", mode,
+		)
+	}
+
+	return nil
 }
 
 // ValidateAuditDelivery rejects unknown audit delivery modes.

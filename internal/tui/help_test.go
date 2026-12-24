@@ -8,7 +8,6 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"shmorby/internal/agent"
 	"shmorby/internal/config"
-	"shmorby/internal/tui/styles"
 )
 
 // Tests that /help opens the help overlay.
@@ -502,7 +501,7 @@ func TestHelpOverlay_ConfigParamsRendered(t *testing.T) {
 		t.Fatal("expected live overrideable params")
 	}
 
-	theme := styles.GetTheme("catppuccin-mocha")
+	theme := GetTheme("catppuccin-mocha")
 	body := renderHelpBody(helpContent("operate", params), theme)
 
 	start := -1
@@ -533,5 +532,8 @@ func TestHelpOverlay_ConfigParamsRendered(t *testing.T) {
 				p.Key,
 			)
 		}
+	}
+	if !strings.Contains(sectionText.String(), "restart to apply") {
+		t.Error("deferred config keys missing restart marker")
 	}
 }

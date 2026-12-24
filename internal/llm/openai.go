@@ -1,41 +1,28 @@
 package llm
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	"shmorby/internal/config"
-	"shmorby/internal/redact"
 )
-
-// maxOpenAITools is OpenAI's hard limit on the number of tools per
-// Chat Completions request ("Expected an array with maximum length
-// 128"). Other OpenAI-compatible providers do not impose this cap, so
-// it is enforced only by the OpenAI provider.
-const maxOpenAITools = 128
 
 // openaiProvider sends requests to the OpenAI API.
 type openaiProvider struct {
-	baseURL string
-	apiKey  string
-	orgID   string
-	model   string
-	client  *http.Client
-	cfg     config.Config
+	model  string
+	client *openAIClient
+	cfg    config.Config
 }
 
 // Returns a new OpenAI provider with the given timeout.
 //
-// The baseURL is normalized — any trailing /v1 is stripped so that the
-// request path does not double /v1.
+// The base URL is normalized by the selected platform: the OpenAI
+// preset strips a trailing /v1, and Azure strips /openai/v1.
 func newOpenAIProvider(
 	baseURL, apiKey, orgID, model string,
 	timeoutSec int,
@@ -45,14 +32,24 @@ func newOpenAIProvider(
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
+	platform := openAIPlatformFor(cfg)
+
 	return &openaiProvider{
-		baseURL: normalizeBaseURL(baseURL),
-		apiKey:  apiKey,
-		orgID:   orgID,
-		model:   model,
-		client: &http.Client{
-			Timeout: timeout,
-		},
+		model: model,
+		client: newOpenAIClient(
+			platform, baseURL, apiKey, timeout,
+			func() http.Header {
+				if orgID == "" ||
+					platform.organizationHeader == "" {
+
+					return nil
+				}
+				header := make(http.Header)
+				header.Set(platform.organizationHeader, orgID)
+
+				return header
+			},
+		),
 		cfg: cfg,
 	}
 }
@@ -62,21 +59,56 @@ func (p *openaiProvider) Name() string {
 	return "openai"
 }
 
-// Truncates the tool list to OpenAI's 128-tool cap, logging when tools
-// are dropped. Callers register built-in tools before MCP tools, so
-// excess (typically MCP) tools at the tail are dropped first.
-func capOpenAITools(tools []ToolDef) []ToolDef {
-	if len(tools) <= maxOpenAITools {
-		return tools
+// Rejects tool requests that cannot use the selected Chat Completions API.
+func (p *openaiProvider) checkToolTransport(
+	model string, tools []ToolDef,
+) error {
+	if len(tools) == 0 || openAITransportFor(p.cfg, model) != openAIAPIChat {
+
+		return nil
 	}
 
-	slog.Warn("openai tool limit exceeded, dropping excess tools",
-		"limit", maxOpenAITools,
-		"requested", len(tools),
-		"dropped", len(tools)-maxOpenAITools,
-	)
+	if openAIToolsModeFor(model) == openAIToolsResponsesOnly {
 
-	return tools[:maxOpenAITools]
+		return &OpenAIToolCapabilityError{
+			Model:     model,
+			Transport: "chat/completions",
+		}
+	}
+
+	return nil
+}
+
+// Builds a Chat Completions request, including automatic reasoning effort.
+func (p *openaiProvider) chatRequestBody(
+	req ChatRequest, stream bool,
+) openaiRequest {
+	body := openaiRequest{
+		Model:           req.Model,
+		Messages:        buildOpenAIMessages(req),
+		Tools:           buildOpenAITools(capOpenAITools(req.Tools)),
+		Stream:          stream,
+		ReasoningEffort: openAIReasoningEffort(p.cfg, req.Model),
+	}
+
+	if stream {
+		body.StreamOptions = &streamOptions{IncludeUsage: true}
+	}
+
+	if body.ReasoningEffort == "" && len(req.Tools) > 0 &&
+		openAIToolsModeFor(req.Model) == openAIToolsEffortNone {
+		body.ReasoningEffort = "none"
+	}
+
+	if req.MaxTokens > 0 {
+		if IsReasoningModel(req.Model) {
+			body.MaxCompletionTokens = req.MaxTokens
+		} else {
+			body.MaxTokens = req.MaxTokens
+		}
+	}
+
+	return body
 }
 
 // Sends a chat request to OpenAI and returns the parsed response.
@@ -87,32 +119,21 @@ func (p *openaiProvider) Chat(
 	if model == "" {
 		model = p.model
 	}
-
-	body := openaiRequest{
-		Model:    model,
-		Messages: buildOpenAIMessages(req),
-		Tools:    buildOpenAITools(capOpenAITools(req.Tools)),
+	req.Model = model
+	if err := p.checkToolTransport(model, req.Tools); err != nil {
+		return ChatResponse{}, err
+	}
+	if openAITransportFor(p.cfg, model) == openAIAPIResponses {
+		return p.responsesChat(ctx, req)
 	}
 
-	// Reasoning models (o-series, gpt-5.x) require
-	// max_completion_tokens; legacy models use max_tokens.
-	if req.MaxTokens > 0 {
-		if IsReasoningModel(model) {
-			body.MaxCompletionTokens = req.MaxTokens
-		} else {
-			body.MaxTokens = req.MaxTokens
-		}
-	}
-
-	resp, err := p.doRequest(ctx, body)
+	body := p.chatRequestBody(req, false)
+	cr, err := doChatCompletions(ctx, p.client, model, body)
 	if err != nil {
+
 		return ChatResponse{}, fmt.Errorf("openai chat: %w", err)
 	}
 
-	cr, err := parseOpenAIResponse(resp)
-	if err != nil {
-		return ChatResponse{}, fmt.Errorf("openai chat: %w", err)
-	}
 	return cr, nil
 }
 
@@ -124,90 +145,77 @@ func (p *openaiProvider) ChatStream(
 	if model == "" {
 		model = p.model
 	}
-
-	body := openaiRequest{
-		Model:    model,
-		Messages: buildOpenAIMessages(req),
-		Tools:    buildOpenAITools(capOpenAITools(req.Tools)),
-		Stream:   true,
-		// Request usage in the final streaming chunk for cost/audit.
-		StreamOptions: &streamOptions{IncludeUsage: true},
+	req.Model = model
+	if err := p.checkToolTransport(model, req.Tools); err != nil {
+		return nil, err
+	}
+	if openAITransportFor(p.cfg, model) == openAIAPIResponses {
+		return p.responsesChatStream(ctx, req)
 	}
 
-	// Reasoning models (o-series, gpt-5.x) require
-	// max_completion_tokens; legacy models use max_tokens.
-	if req.MaxTokens > 0 {
-		if IsReasoningModel(model) {
-			body.MaxCompletionTokens = req.MaxTokens
-		} else {
-			body.MaxTokens = req.MaxTokens
-		}
-	}
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(body); err != nil {
-		return nil, fmt.Errorf("encode request: %w", err)
-	}
-
-	httpReq, err := http.NewRequestWithContext(
-		ctx, http.MethodPost,
-		p.baseURL+"/v1/chat/completions", &buf,
-	)
+	body := p.chatRequestBody(req, true)
+	events, err := doChatCompletionsStream(ctx, p.client, model, body)
 	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
-	}
-	p.setHeaders(httpReq)
 
-	httpResp, err := p.client.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("http request: %w", err)
+		return nil, fmt.Errorf("openai chat: %w", err)
 	}
 
-	if httpResp.StatusCode >= 400 {
-		// Limit and redact error body to prevent API key
-		// echo-back from leaking into logs.
-		bodyBytes, _ := io.ReadAll(io.LimitReader(httpResp.Body, 1024))
-		httpResp.Body.Close()
-		return nil, fmt.Errorf(
-			"openai returned status %d: %s",
-			httpResp.StatusCode, redact.SecretString(string(bodyBytes)),
-		)
-	}
-
-	events := make(chan StreamEvent)
-	go p.readSSEStream(ctx, httpResp.Body, events)
 	return events, nil
 }
 
-// Reads SSE lines and emits StreamEvents until done or error.
-// The ctx parameter allows the caller to cancel the stream; when
-// cancelled, the goroutine closes the body to unblock the scanner
-// and exits promptly to prevent goroutine leaks on cancel.
-func (p *openaiProvider) readSSEStream(
+// Sends a non-streaming Chat Completions request using the supplied
+// client.
+func doChatCompletions(
+	ctx context.Context,
+	client *openAIClient,
+	model string,
+	body openaiRequest,
+) (ChatResponse, error) {
+	var resp openaiResponse
+	if err := client.doJSON(
+		ctx, openAITransportChat, model, body, &resp,
+	); err != nil {
+
+		return ChatResponse{}, err
+	}
+
+	return parseOpenAIResponse(resp)
+}
+
+// Starts a streamed Chat Completions request using the supplied
+// client.
+func doChatCompletionsStream(
+	ctx context.Context,
+	client *openAIClient,
+	model string,
+	body openaiRequest,
+) (<-chan StreamEvent, error) {
+	httpResp, err := client.postStream(
+		ctx, openAITransportChat, model, body,
+	)
+	if err != nil {
+
+		return nil, err
+	}
+
+	events := make(chan StreamEvent)
+	go readChatSSEStream(ctx, httpResp.Body, events)
+
+	return events, nil
+}
+
+// Reads chat-completion events and emits internal stream events.
+func readChatSSEStream(
 	ctx context.Context,
 	body io.ReadCloser,
 	events chan<- StreamEvent,
 ) {
 	defer close(events)
-	defer func() { _ = body.Close() }()
-
-	// Close the body when context is cancelled to unblock
-	// scanner.Scan() which blocks on the HTTP response body.
-	go func() {
-		<-ctx.Done()
-		body.Close()
-	}()
-
-	scanner := bufio.NewScanner(body)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-		data := strings.TrimPrefix(line, "data: ")
+	err := scanSSE(ctx, body, func(_ string, data string) bool {
 		if data == "[DONE]" {
 			events <- StreamEvent{Type: "done", Done: true}
-			return
+
+			return false
 		}
 
 		var chunk openaiStreamChunk
@@ -216,11 +224,11 @@ func (p *openaiProvider) readSSEStream(
 				Type:  "error",
 				Delta: fmt.Sprintf("parse error: %v", err),
 			}
-			return
+
+			return false
 		}
-		// Usage-only chunks (final streaming chunk with
-		// stream_options.include_usage) have empty choices — surface
-		// usage via a dedicated StreamEvent for audit/cost logging.
+
+		// Final usage chunks can have no choices.
 		if len(chunk.Choices) == 0 {
 			if chunk.Usage != nil {
 				events <- StreamEvent{
@@ -233,44 +241,38 @@ func (p *openaiProvider) readSSEStream(
 					),
 				}
 			}
-			continue
+
+			return true
 		}
 		delta := chunk.Choices[0].Delta
 		finish := chunk.Choices[0].FinishReason
-
 		if delta.Content != nil && *delta.Content != "" {
 			events <- StreamEvent{
-				Type:  "text",
-				Delta: *delta.Content,
+				Type: "text", Delta: *delta.Content,
 			}
 		}
-		// Reasoning deltas from o-series and gpt-5.x models.
-		// StreamEvent already has a "reasoning" type used by other
-		// providers, so this wires it up for OpenAI.
+		// Keep reasoning separate from assistant text.
 		if delta.Reasoning != nil && *delta.Reasoning != "" {
 			events <- StreamEvent{
-				Type:  "reasoning",
-				Delta: *delta.Reasoning,
+				Type: "reasoning", Delta: *delta.Reasoning,
 			}
 		}
 		for _, tc := range delta.ToolCalls {
-			args := ""
-			if tc.Function.Arguments != "" {
-				args = tc.Function.Arguments
-			}
+			args := tc.Function.Arguments
 			events <- StreamEvent{
-				Type:    "tool-call",
-				ToolID:  tc.ID,
-				Tool:    tc.Function.Name,
-				Content: args,
+				Type: "tool-call", ToolID: tc.ID,
+				Tool: tc.Function.Name, Content: args,
 			}
 		}
 		if finish != "" {
 			events <- StreamEvent{Type: "done", Done: true}
-			return
+
+			return false
 		}
-	}
-	if err := scanner.Err(); err != nil {
+
+		return true
+	})
+	if err != nil {
 		events <- StreamEvent{
 			Type:  "error",
 			Delta: fmt.Sprintf("stream read error: %v", err),
@@ -278,7 +280,7 @@ func (p *openaiProvider) readSSEStream(
 	}
 }
 
-// Fetches model info from the OpenAI /v1/models endpoint.
+// Fetches model info from the platform's models endpoint.
 func (p *openaiProvider) fetchModelInfo(
 	ctx context.Context, model string,
 ) (ModelInfo, error) {
@@ -292,10 +294,32 @@ func (p *openaiProvider) fetchModelInfo(
 			MaxContextLength int `json:"max_context_length"`
 		} `json:"data"`
 	}
-	if err := fetchModelJSON(
-		ctx, p.client, p.baseURL+"/v1/models/"+model, "openai",
-		&resp, p.requestHeaders(),
+	if err := p.client.getJSON(
+		ctx, p.client.platform.modelsPath+"/"+model, &resp,
 	); err != nil {
+		if cw, ok := matchOpenAIContextWindow(model); ok &&
+			modelNameMatches(bareOpenAIModel(model), "gpt-6") {
+			mot, _ := matchOpenAIMaxOutputTokens(model)
+			keys := []string{model, bareOpenAIModel(model)}
+			for _, key := range keys {
+				if override, ok := p.cfg.Models[key]; ok {
+					if override.ContextWindow > 0 {
+						cw = override.ContextWindow
+					}
+					if override.MaxOutputTokens > 0 {
+						mot = override.MaxOutputTokens
+					}
+					break
+				}
+			}
+			supportsTools, toolCalling := openAIToolCallingInfo(p.cfg, model)
+			return ModelInfo{
+				ContextWindow:   cw,
+				MaxOutputTokens: mot,
+				SupportsTools:   supportsTools,
+				ToolCalling:     toolCalling,
+			}, nil
+		}
 		return ModelInfo{}, err
 	}
 
@@ -319,10 +343,13 @@ func (p *openaiProvider) fetchModelInfo(
 	// is applied automatically without requiring a config override.
 	_mot, _ := matchOpenAIMaxOutputTokens(model)
 
+	supportsTools, toolCalling := openAIToolCallingInfo(p.cfg, model)
+
 	return ModelInfo{
 		ContextWindow:   cw,
 		MaxOutputTokens: _mot,
-		SupportsTools:   true,
+		SupportsTools:   supportsTools,
+		ToolCalling:     toolCalling,
 	}, nil
 }
 
@@ -333,10 +360,13 @@ func (p *openaiProvider) ModelInfo(
 	if model == "" {
 		model = p.model
 	}
-	return FetchModelInfo(ctx, p, model, p.cfg)
+	info, err := FetchModelInfo(ctx, p, model, p.cfg)
+	info.SupportsTools, info.ToolCalling = openAIToolCallingInfo(p.cfg, model)
+
+	return info, err
 }
 
-// Fetches available models from the OpenAI /v1/models endpoint. The
+// Fetches available models from the platform's models endpoint. The
 // list API returns no capability metadata, so only IDs are populated.
 func (p *openaiProvider) ListModels(
 	ctx context.Context, _ string,
@@ -346,9 +376,8 @@ func (p *openaiProvider) ListModels(
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	if err := fetchModelJSON(
-		ctx, p.client, p.baseURL+"/v1/models", "openai",
-		&resp, p.requestHeaders(),
+	if err := p.client.getJSON(
+		ctx, p.client.platform.modelsPath, &resp,
 	); err != nil {
 		return nil, err
 	}
@@ -369,9 +398,18 @@ func (p *openaiProvider) ListModels(
 // resolve via the longest registry key that is a prefix of the
 // requested name — see matchOpenAIContextWindow.
 //
-// Values verified against OpenAI platform docs (2026-08-07):
+// Values verified against OpenAI platform docs (2026-12-07):
 // https://platform.openai.com/docs/models
 var openAIModelContextWindows = map[string]int{
+	"gpt-6":         1050000,
+	"gpt-6-sol":     1050000,
+	"gpt-6-luna":    1050000,
+	"gpt-6-astra":   1050000,
+	"gpt-6.1-sol":   1050000,
+	"gpt-6.1-terra": 1050000,
+	"gpt-6.2-astra": 1050000,
+	"gpt-6.2-sol":   1050000,
+
 	// GPT-5.6 series — current flagship (Aug 2026)
 	"gpt-5.6-sol":   1050000,
 	"gpt-5.6-terra": 1050000,
@@ -433,6 +471,15 @@ var openAIModelContextWindows = map[string]int{
 // Used to populate ModelInfo.MaxOutputTokens so the output cap
 // is applied automatically (previously only set via config override).
 var openAIModelMaxOutputTokens = map[string]int{
+	"gpt-6":         128000,
+	"gpt-6-sol":     128000,
+	"gpt-6-luna":    128000,
+	"gpt-6-astra":   128000,
+	"gpt-6.1-sol":   128000,
+	"gpt-6.1-terra": 128000,
+	"gpt-6.2-astra": 128000,
+	"gpt-6.2-sol":   128000,
+
 	// GPT-5.6 / 5.5 / 5.4 — 128K max output
 	"gpt-5.6-sol":   128000,
 	"gpt-5.6-terra": 128000,
@@ -502,20 +549,49 @@ func matchOpenAIMaxOutputTokens(model string) (int, bool) {
 	return bestMOT, found
 }
 
-// matchOpenAIContextWindow returns the known context window for a
-// model. An exact registry key wins; otherwise the longest key that
-// is a prefix of the model ending at a name boundary (dash, dot, or
-// underscore) is used, so snapshot IDs like gpt-4o-mini-2024-07-18
-// resolve to gpt-4o-mini (128000). Returns false when no key matches.
-func matchOpenAIContextWindow(model string) (int, bool) {
-	if cw, ok := openAIModelContextWindows[model]; ok {
+// modelContextWindowsByPlatform maps a platform name to its model
+// context-window table. Shared OpenAI model IDs fall back through
+// matchModelContextWindow after the platform-specific table is checked.
+var modelContextWindowsByPlatform = map[string]map[string]int{
+	opencodeZenPlatform.name: zenModelContextWindows,
+}
+
+// matchModelContextWindow returns the known context window for a
+// model on the given platform. Registered non-OpenAI platforms fall
+// back to exact OpenAI IDs shared with that platform.
+func matchModelContextWindow(platform, model string) (int, bool) {
+	table, known := modelContextWindowsByPlatform[platform]
+	if !known {
+
+		return 0, false
+	}
+
+	if cw, ok := matchModelContextWindowTable(table, model); ok {
+
+		return cw, true
+	}
+
+	cw, ok := openAIModelContextWindows[model]
+
+	return cw, ok
+}
+
+// matchModelContextWindowTable returns a context window from table.
+// An exact key wins; otherwise the longest key that is a prefix of
+// the model ending at a name boundary (dash, dot, or underscore) is
+// used, so snapshot IDs resolve to their base model.
+func matchModelContextWindowTable(
+	table map[string]int, model string,
+) (int, bool) {
+	if cw, ok := table[model]; ok {
+
 		return cw, true
 	}
 
 	best := 0
 	bestCW := 0
 	found := false
-	for key, cw := range openAIModelContextWindows {
+	for key, cw := range table {
 		if len(key) <= best || len(key) >= len(model) {
 			continue
 		}
@@ -529,105 +605,16 @@ func matchOpenAIContextWindow(model string) (int, bool) {
 		bestCW = cw
 		found = true
 	}
+
 	return bestCW, found
 }
 
-// Sends an OpenAI request with retries for 429 and 5xx errors.
-func (p *openaiProvider) doRequest(
-	ctx context.Context, body openaiRequest,
-) (openaiResponse, error) {
-	var lastErr error
-
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			backoff := time.Duration(1<<uint(attempt-1)) * time.Second
-			select {
-			case <-ctx.Done():
-				return openaiResponse{}, ctx.Err()
-			case <-time.After(backoff):
-			}
-		}
-
-		var buf bytes.Buffer
-		if err := json.NewEncoder(&buf).Encode(body); err != nil {
-			return openaiResponse{}, fmt.Errorf("encode request: %w", err)
-		}
-
-		req, err := http.NewRequestWithContext(
-			ctx, http.MethodPost,
-			p.baseURL+"/v1/chat/completions", &buf,
-		)
-		if err != nil {
-			return openaiResponse{}, fmt.Errorf("create request: %w", err)
-		}
-		p.setHeaders(req)
-
-		httpResp, err := p.client.Do(req)
-		if err != nil {
-			return openaiResponse{}, fmt.Errorf("http request: %w", err)
-		}
-
-		if httpResp.StatusCode == 401 {
-			_, _ = io.Copy(io.Discard, httpResp.Body)
-			httpResp.Body.Close()
-			return openaiResponse{}, fmt.Errorf("invalid API key")
-		}
-		if httpResp.StatusCode == 429 ||
-			httpResp.StatusCode == 500 ||
-			httpResp.StatusCode == 502 ||
-			httpResp.StatusCode == 503 {
-			lastErr = fmt.Errorf(
-				"openai returned status %d", httpResp.StatusCode,
-			)
-			_, _ = io.Copy(io.Discard, httpResp.Body)
-			httpResp.Body.Close()
-			continue
-		}
-		if httpResp.StatusCode >= 400 {
-			// Limit and redact error body to prevent API key
-			// echo-back from leaking into logs.
-			bodyBytes, _ := io.ReadAll(io.LimitReader(httpResp.Body, 1024))
-			httpResp.Body.Close()
-			return openaiResponse{}, fmt.Errorf(
-				"openai returned status %d: %s",
-				httpResp.StatusCode, redact.SecretString(string(bodyBytes)),
-			)
-		}
-
-		var openaiResp openaiResponse
-		if err := json.NewDecoder(httpResp.Body).Decode(&openaiResp); err != nil {
-			httpResp.Body.Close()
-			return openaiResponse{}, fmt.Errorf("decode response: %w", err)
-		}
-		httpResp.Body.Close()
-
-		return openaiResp, nil
-	}
-
-	return openaiResponse{},
-		fmt.Errorf("openai request failed after retries: %w", lastErr)
-}
-
-// Returns the headers every OpenAI request carries: content type,
-// bearer token, and the optional organization ID.
-func (p *openaiProvider) requestHeaders() http.Header {
-	h := http.Header{}
-	h.Set("Content-Type", "application/json")
-	h.Set("Authorization", "Bearer "+p.apiKey)
-	if p.orgID != "" {
-		h.Set("OpenAI-Organization", p.orgID)
-	}
-
-	return h
-}
-
-// Applies the standard headers to a request.
-func (p *openaiProvider) setHeaders(req *http.Request) {
-	for k, v := range p.requestHeaders() {
-		for _, val := range v {
-			req.Header.Set(k, val)
-		}
-	}
+// matchOpenAIContextWindow returns the known context window for an
+// OpenAI model using longest-prefix matching.
+func matchOpenAIContextWindow(model string) (int, bool) {
+	return matchModelContextWindowTable(
+		openAIModelContextWindows, model,
+	)
 }
 
 // Streaming chunk from OpenAI SSE response.

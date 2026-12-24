@@ -14,7 +14,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,6 +29,27 @@ import (
 type Executor interface {
 	Run(ctx context.Context, name string, args ...string) ([]byte, error)
 }
+
+// RunOpts carries optional per-command stdin and environment.
+// The zero value preserves Run behavior: no stdin and the inherited
+// environment.
+type RunOpts struct {
+	Stdin []byte   // nil preserves the default /dev/null stdin
+	Env   []string // appended to os.Environ(); later entries win
+	Unset []string // names removed after Env is applied
+}
+
+// OptionsExecutor is implemented by executors that support RunOpts.
+// Callers that need stdin or env must type-assert this interface.
+type OptionsExecutor interface {
+	RunWith(
+		ctx context.Context, opts RunOpts, name string,
+		args ...string,
+	) ([]byte, error)
+}
+
+// MaxStdinBytes caps bytes delivered on a child's stdin.
+const MaxStdinBytes = 64 << 10
 
 // MaxOutputBufferBytes caps how many bytes per output stream are
 // buffered while a command runs; a runaway command must not grow
@@ -41,13 +64,33 @@ type OSExecutor struct{}
 
 // Run executes a command with context, process-group isolation,
 // and context-aware pipe reads. Returns combined output or error.
-func (OSExecutor) Run(
+func (e OSExecutor) Run(
 	ctx context.Context, name string, args ...string,
 ) ([]byte, error) {
+	return e.RunWith(ctx, RunOpts{}, name, args...)
+}
+
+// RunWith executes a command with optional stdin and environment
+// overrides while preserving all Run guarantees.
+func (OSExecutor) RunWith(
+	ctx context.Context, opts RunOpts, name string, args ...string,
+) ([]byte, error) {
+	if len(opts.Stdin) > MaxStdinBytes {
+		return nil, fmt.Errorf(
+			"exec: stdin exceeds %d bytes", MaxStdinBytes,
+		)
+	}
+
 	start := time.Now()
 
 	cmd := exec.Command(name, args...)
 	SetupProcessGroup(cmd)
+	if opts.Stdin != nil {
+		cmd.Stdin = bytes.NewReader(opts.Stdin)
+	}
+	if len(opts.Env) > 0 || len(opts.Unset) > 0 {
+		cmd.Env = buildEnv(opts.Env, opts.Unset)
+	}
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -137,6 +180,43 @@ func (OSExecutor) Run(
 	}
 
 	return combined, nil
+}
+
+// Builds a child environment from os.Environ plus add, then removes
+// unset names. Later values win and duplicate names are dropped so a
+// child getenv sees exactly one value.
+func buildEnv(add, unset []string) []string {
+	all := append(os.Environ(), add...)
+
+	blocked := make(map[string]struct{}, len(unset))
+	for _, name := range unset {
+		blocked[name] = struct{}{}
+	}
+
+	seen := make(map[string]struct{}, len(all))
+	reversed := make([]string, 0, len(all))
+	for i := len(all) - 1; i >= 0; i-- {
+		entry := all[i]
+		name := entry
+		if idx := strings.IndexByte(entry, '='); idx >= 0 {
+			name = entry[:idx]
+		}
+		if _, ok := blocked[name]; ok {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		reversed = append(reversed, entry)
+	}
+
+	out := make([]string, 0, len(reversed))
+	for i := len(reversed) - 1; i >= 0; i-- {
+		out = append(out, reversed[i])
+	}
+
+	return out
 }
 
 // ContextReader wraps an io.Reader and returns context.Canceled

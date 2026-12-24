@@ -7,7 +7,7 @@ import (
 
 	"shmorby/internal/memory"
 	"shmorby/internal/session"
-	"shmorby/internal/xuuid"
+	"shmorby/internal/util"
 )
 
 func (c *Compressor) Offload(
@@ -28,7 +28,7 @@ func (c *Compressor) offload(
 	}
 
 	for _, msg := range messages {
-		id, err := xuuid.New()
+		id, err := util.NewUUID()
 		if err != nil {
 			return fmt.Errorf("generate id: %w", err)
 		}

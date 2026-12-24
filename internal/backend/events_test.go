@@ -95,6 +95,7 @@ func TestEventTypes_AreStable(t *testing.T) {
 		EventSessionDeleted:    "session.deleted",
 		EventInputAccepted:     "input.accepted",
 		EventInputCancelled:    "input.cancelled",
+		EventInputFailed:       "input.failed",
 		EventExecutionStarted:  "execution.started",
 		EventExecutionOutput:   "execution.output",
 		EventExecutionEnded:    "execution.ended",

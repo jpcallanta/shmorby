@@ -15,33 +15,104 @@ const (
 	goModelPrefix  = "opencode-go/"
 )
 
+// Provides the picker value for Go subscription models.
+const OpenCodeGoPlatform = "opencode-go"
+
+// Reports whether model selects the Go subscription route.
+func IsOpenCodeGoModel(model string) bool {
+	return strings.HasPrefix(model, goModelPrefix)
+}
+
+// Returns model with the Go route prefix applied.
+func OpenCodeGoModelID(model string) string {
+	model = strings.TrimPrefix(model, goModelPrefix)
+	model = strings.TrimPrefix(model, zenModelPrefix)
+	return goModelPrefix + model
+}
+
+// Returns model with the Go route prefix removed.
+func OpenCodeZenModelID(model string) string {
+	return strings.TrimPrefix(model, goModelPrefix)
+}
+
+// Reports when a Zen model cannot use tools on forced Chat Completions.
+type OpencodeZenToolCapabilityError struct {
+	Model string
+}
+
+// Formats a capability error with the selected model and transport.
+func (e *OpencodeZenToolCapabilityError) Error() string {
+
+	return fmt.Sprintf(
+		"opencode_zen: model %q cannot call tools on "+
+			"/v1/chat/completions; set opencode_zen.api to "+
+			"auto or responses",
+		e.Model,
+	)
+}
+
+// Validates the opencode_zen transport setting.
+func validateOpencodeZenConfig(cfg config.Config) error {
+	if err := validateAPIValue(
+		"opencode_zen.api", cfg.OpencodeZen.API,
+	); err != nil {
+
+		return err
+	}
+
+	if err := validateModelAPIs(cfg); err != nil {
+
+		return err
+	}
+
+	return validateModelReasoningEfforts(cfg)
+}
+
+// Selects the configured or automatic transport for a Zen or Go model.
+func zenTransportFor(
+	cfg config.Config, model string,
+) openAITransport {
+	api := cfg.OpencodeZen.API
+	if override := modelAPI(cfg, model); override != "" {
+		api = override
+	}
+
+	return resolveOpenAITransport(
+		api,
+		openAIToolsModeFor(model) == openAIToolsResponsesOnly,
+	)
+}
+
+// Returns a Zen model ID without its route prefix.
+func normalizeZenModelID(model string) string {
+	model = strings.TrimPrefix(model, goModelPrefix)
+
+	return strings.TrimPrefix(model, zenModelPrefix)
+}
+
 // opencodeZenProvider sends requests to the OpencodeZen API.
 type opencodeZenProvider struct {
-	baseURL   string
-	apiKey    string
 	model     string
-	client    *http.Client
+	client    *openAIClient
 	cfg       config.Config
-	sessionID string // stable per-conversation ID for X-Opencode-Session header
+	sessionID string
 }
 
 // Returns a new OpencodeZen provider with a 120s HTTP client timeout.
-//
-// The baseURL is normalized — any trailing /v1 is stripped so that the
-// shared doOpenAIRequest appends /v1 without doubling.
 func newOpencodeZenProvider(
 	baseURL, apiKey, model string,
 	cfg config.Config,
 ) *opencodeZenProvider {
-	return &opencodeZenProvider{
-		baseURL: normalizeBaseURL(baseURL),
-		apiKey:  apiKey,
-		model:   model,
-		client: &http.Client{
-			Timeout: 120 * time.Second,
-		},
-		cfg: cfg,
+	provider := &opencodeZenProvider{
+		model: model,
+		cfg:   cfg,
 	}
+	provider.client = newOpenAIClient(
+		opencodeZenPlatform, baseURL, apiKey, 120*time.Second,
+		provider.zenSessionHeader,
+	)
+
+	return provider
 }
 
 // Returns the provider name "opencode_zen".
@@ -65,20 +136,58 @@ func (o *opencodeZenProvider) zenSessionHeader() http.Header {
 	return http.Header{"X-Opencode-Session": {o.sessionID}}
 }
 
+// Rejects Go inference requests without the required session header.
+func (o *opencodeZenProvider) requireGoSession(model string) error {
+	if strings.HasPrefix(model, goModelPrefix) && o.sessionID == "" {
+
+		return fmt.Errorf(
+			"opencode_zen: %s models require X-Opencode-Session; "+
+				"no session ID is set",
+			goModelPrefix,
+		)
+	}
+
+	return nil
+}
+
+// Rejects tool requests that cannot use forced Chat Completions.
+func (o *opencodeZenProvider) checkToolTransport(
+	model string, tools []ToolDef,
+) error {
+	if len(tools) == 0 ||
+		zenTransportFor(o.cfg, model) == openAITransportResponses {
+
+		return nil
+	}
+
+	if openAIToolsModeFor(model) == openAIToolsResponsesOnly {
+
+		return &OpencodeZenToolCapabilityError{Model: model}
+	}
+
+	return nil
+}
+
 // resolveModel returns the effective base URL and stripped model name
 // based on the model prefix:
 //
-//	opencode-go/<name> → o.baseURL/go + <name>  (Go subscription endpoint)
-//	opencode/<name>    → o.baseURL     + <name>  (Zen pay-as-you-go endpoint)
-//	<name>             → o.baseURL     + <name>  (unprefixed, backwards compatible)
+//	opencode-go/<name> → baseURL/go + <name>  (Go subscription endpoint)
+//	opencode/<name>    → baseURL     + <name>  (Zen pay-as-you-go endpoint)
+//	<name>             → baseURL     + <name>
+//	                       (unprefixed, backwards compatible)
 func (o *opencodeZenProvider) resolveModel(model string) (baseURL, effectiveModel string) {
+	baseURL = o.client.baseURL
+
 	if strings.HasPrefix(model, goModelPrefix) {
-		return strings.TrimRight(o.baseURL, "/") + "/go", strings.TrimPrefix(model, goModelPrefix)
+		return strings.TrimRight(baseURL, "/") + "/go",
+			o.client.platform.normalizeModel(model)
 	}
+
 	if strings.HasPrefix(model, zenModelPrefix) {
-		return o.baseURL, strings.TrimPrefix(model, zenModelPrefix)
+		return baseURL, o.client.platform.normalizeModel(model)
 	}
-	return o.baseURL, model
+
+	return baseURL, o.client.platform.normalizeModel(model)
 }
 
 // Sends a chat request to OpencodeZen and returns the parsed response.
@@ -90,12 +199,48 @@ func (o *opencodeZenProvider) Chat(
 		model = o.model
 	}
 
+	if err := o.requireGoSession(model); err != nil {
+		return ChatResponse{}, err
+	}
+
+	if err := o.checkToolTransport(model, req.Tools); err != nil {
+		return ChatResponse{}, err
+	}
+
 	baseURL, effectiveModel := o.resolveModel(model)
 
+	if zenTransportFor(o.cfg, model) == openAITransportResponses {
+		return doResponsesChat(
+			ctx, o.client.withBaseURL(baseURL), effectiveModel, req,
+			modelReasoningEffort(o.cfg, model),
+		)
+	}
+
+	body := zenChatRequestBody(effectiveModel, req, false)
+	cr, err := doChatCompletions(
+		ctx, o.client.withBaseURL(baseURL), effectiveModel, body,
+	)
+	if err != nil {
+
+		return ChatResponse{}, fmt.Errorf("opencode_zen chat: %w", err)
+	}
+
+	return cr, nil
+}
+
+// Builds a Chat Completions request for Zen or Go.
+func zenChatRequestBody(
+	effectiveModel string, req ChatRequest, stream bool,
+) openaiRequest {
 	body := openaiRequest{
 		Model:    effectiveModel,
 		Messages: buildOpenAIMessages(req),
 		Tools:    buildOpenAITools(req.Tools),
+		Stream:   stream,
+	}
+
+	if stream {
+		body.StreamOptions = &streamOptions{IncludeUsage: true}
 	}
 
 	// Reasoning models (o-series, gpt-5.x) require
@@ -108,24 +253,14 @@ func (o *opencodeZenProvider) Chat(
 		}
 	}
 
-	resp, err := doOpenAIRequest(
-		ctx, o.client, baseURL, o.apiKey, "opencode_zen", body,
-		o.zenSessionHeader(),
-	)
-	if err != nil {
-		return ChatResponse{}, fmt.Errorf("opencode_zen chat: %w", err)
-	}
-
-	cr, err := parseOpenAIResponse(resp)
-	if err != nil {
-		return ChatResponse{}, fmt.Errorf("opencode_zen chat: %w", err)
-	}
-	return cr, nil
+	return body
 }
 
 // Known context windows for Zen models.
 // The /v1/models API does not return context_length, so we maintain
-// this map as our source of truth.
+// this map as our source of truth. OpenAI model IDs shared with Zen
+// are resolved by exact lookup in the OpenAI table through
+// matchModelContextWindow.
 var zenModelContextWindows = map[string]int{
 	// DeepSeek V4
 	"deepseek-v4-pro":        1000000,
@@ -148,38 +283,6 @@ var zenModelContextWindows = map[string]int{
 	"gemini-3.5-flash": 1048576,
 	"gemini-3.1-pro":   2097152,
 	"gemini-3-flash":   1048576,
-
-	// OpenAI GPT-5 series — keep in sync with
-	// openAIModelContextWindows (openai.go) to avoid drift.
-	// Values verified against OpenAI platform docs (2026-08-07).
-
-	// GPT-5.6 — current flagship (1M context, 128K output)
-	"gpt-5.6-sol":   1050000,
-	"gpt-5.6-terra": 1050000,
-	"gpt-5.6-luna":  1050000,
-
-	// GPT-5.5 / 5.4 — 1M context (272K was pricing tier, not window)
-	"gpt-5.5":     1050000,
-	"gpt-5.5-pro": 1050000,
-	"gpt-5.4":     1050000,
-	"gpt-5.4-pro": 1050000,
-
-	// GPT-5.4 mini/nano — 400K context
-	"gpt-5.4-mini": 400000,
-	"gpt-5.4-nano": 400000,
-
-	// GPT-5.3 codex — 400K context (estimated)
-	"gpt-5.3-codex":       400000,
-	"gpt-5.3-codex-spark": 400000,
-
-	// GPT-5.2 / 5.1 — 400K context
-	"gpt-5.2":      400000,
-	"gpt-5.1":      400000,
-	"gpt-5.1-mini": 400000,
-
-	// GPT-5 — 272K context
-	"gpt-5":      272000,
-	"gpt-5-nano": 272000,
 
 	// Qwen
 	"qwen3.7-max":  1000000,
@@ -243,11 +346,8 @@ func (o *opencodeZenProvider) fetchModelInfo(
 		} `json:"data"`
 	}
 	// Include session header for Zen API compliance.
-	if err := fetchModelJSON(
-		ctx, o.client, baseURL+"/v1/models", "opencode_zen",
-		&resp,
-		http.Header{"Authorization": {"Bearer " + o.apiKey}},
-		o.zenSessionHeader(),
+	if err := o.client.withBaseURL(baseURL).getJSON(
+		ctx, opencodeZenPlatform.modelsPath, &resp,
 	); err != nil {
 		return ModelInfo{}, err
 	}
@@ -256,7 +356,9 @@ func (o *opencodeZenProvider) fetchModelInfo(
 		if m.ID == effectiveModel {
 			cw := m.ContextLength
 			if cw == 0 {
-				cw = zenModelContextWindows[effectiveModel]
+				cw, _ = matchModelContextWindow(
+					opencodeZenPlatform.name, effectiveModel,
+				)
 			}
 			if cw == 0 {
 				return ModelInfo{}, fmt.Errorf("model %q context length unknown", effectiveModel)
@@ -279,20 +381,63 @@ func (o *opencodeZenProvider) ModelInfo(
 	if model == "" {
 		model = o.model
 	}
-	return FetchModelInfo(ctx, o, model, o.cfg)
+
+	info, err := FetchModelInfo(ctx, o, model, o.cfg)
+	if zenTransportFor(o.cfg, model) == openAITransportChat &&
+		openAIToolsModeFor(model) == openAIToolsResponsesOnly {
+
+		info.SupportsTools = false
+		info.ToolCalling = "Responses only; set opencode_zen.api or " +
+			"models.<id>.api to auto or responses"
+	}
+
+	return info, err
 }
 
-// Streams a chat response (not yet implemented for OpencodeZen).
+// Streams a response over Chat Completions or Responses.
 func (o *opencodeZenProvider) ChatStream(
-	_ context.Context, _ ChatRequest,
+	ctx context.Context, req ChatRequest,
 ) (<-chan StreamEvent, error) {
-	return nil, fmt.Errorf("opencode_zen: streaming not yet supported")
+	model := req.Model
+	if model == "" {
+		model = o.model
+	}
+
+	if err := o.requireGoSession(model); err != nil {
+		return nil, err
+	}
+
+	if err := o.checkToolTransport(model, req.Tools); err != nil {
+		return nil, err
+	}
+
+	baseURL, effectiveModel := o.resolveModel(model)
+
+	if zenTransportFor(o.cfg, model) == openAITransportResponses {
+
+		return doResponsesChatStream(
+			ctx, o.client.withBaseURL(baseURL), effectiveModel, req,
+			modelReasoningEffort(o.cfg, model),
+		)
+	}
+
+	body := zenChatRequestBody(effectiveModel, req, true)
+	events, err := doChatCompletionsStream(
+		ctx, o.client.withBaseURL(baseURL), effectiveModel, body,
+	)
+	if err != nil {
+
+		return nil, fmt.Errorf("opencode_zen chat: %w", err)
+	}
+
+	return events, nil
 }
 
 // Fetches available models from the catalog the given model
 // resolves to — the Go subscription endpoint for opencode-go/ models,
 // the pay-as-you-go endpoint otherwise — so the list always contains
-// the model named on the line above it.
+// the model named on the line above it. Go IDs retain their route prefix
+// so selecting a row stays on the Go endpoint.
 func (o *opencodeZenProvider) ListModels(
 	ctx context.Context, model string,
 ) ([]ModelSummary, error) {
@@ -300,6 +445,7 @@ func (o *opencodeZenProvider) ListModels(
 		model = o.model
 	}
 
+	goRoute := strings.HasPrefix(model, goModelPrefix)
 	baseURL, _ := o.resolveModel(model)
 
 	var resp struct {
@@ -309,11 +455,8 @@ func (o *opencodeZenProvider) ListModels(
 		} `json:"data"`
 	}
 	// Include session header for Zen API compliance.
-	if err := fetchModelJSON(
-		ctx, o.client, baseURL+"/v1/models", "opencode_zen",
-		&resp,
-		http.Header{"Authorization": {"Bearer " + o.apiKey}},
-		o.zenSessionHeader(),
+	if err := o.client.withBaseURL(baseURL).getJSON(
+		ctx, opencodeZenPlatform.modelsPath, &resp,
 	); err != nil {
 		return nil, err
 	}
@@ -324,10 +467,16 @@ func (o *opencodeZenProvider) ListModels(
 		if cw == 0 {
 			// The API omits context_length; the registry is the
 			// source of truth (same fallback as fetchModelInfo).
-			cw = zenModelContextWindows[m.ID]
+			cw, _ = matchModelContextWindow(
+				opencodeZenPlatform.name, m.ID,
+			)
+		}
+		id := m.ID
+		if goRoute && !strings.HasPrefix(id, goModelPrefix) {
+			id = goModelPrefix + id
 		}
 		models[i] = ModelSummary{
-			ID:            m.ID,
+			ID:            id,
 			ContextWindow: cw,
 		}
 	}

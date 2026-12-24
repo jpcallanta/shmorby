@@ -550,6 +550,110 @@ func TestCheckConfig_UnknownProvider(t *testing.T) {
 	}
 }
 
+func TestCheckConfig_ValidatorErrorIsSingleLine(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "shmorby.yaml")
+	content := "provider: ollama\nunknown_option: true\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	res := CheckConfig(context.Background(), ProviderInfo{
+		ConfigFilePath: path,
+		ConfigValidator: func(string) error {
+			return fmt.Errorf(
+				"validation failed:\n  - unknown key: %q\n  - bad value",
+				"unknown_option",
+			)
+		},
+	})
+	if res.Status != "degraded" {
+		t.Errorf("want degraded, got %q (%s)", res.Status, res.Details)
+	}
+	if strings.Contains(res.Details, "\n") {
+		t.Errorf("want single-line details, got %q", res.Details)
+	}
+	for _, want := range []string{
+		"unknown key", "bad value",
+	} {
+		if !strings.Contains(res.Details, want) {
+			t.Errorf("want %q in %q", want, res.Details)
+		}
+	}
+}
+
+func TestCheckConfig_MissingFieldsErrorSurfaced(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "shmorby.yaml")
+	content := "provider: ollama\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	res := CheckConfig(context.Background(), ProviderInfo{
+		ConfigFilePath: path,
+		ConfigMissingFields: func(string) ([]string, error) {
+			return nil, fmt.Errorf("read source: denied")
+		},
+	})
+	if res.Status != "ok" {
+		t.Errorf("want ok, got %q (%s)", res.Status, res.Details)
+	}
+	if !strings.Contains(res.Details, "missing field check failed") {
+		t.Errorf("want missing field error in %q", res.Details)
+	}
+}
+
+func TestCheckConfig_UnknownKey(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "shmorby.yaml")
+	content := `provider: ollama
+unknown_option: true
+`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	res := CheckConfig(context.Background(), ProviderInfo{
+		ConfigFilePath: path,
+		ConfigValidator: func(string) error {
+			return fmt.Errorf(`unknown key: "unknown_option"`)
+		},
+	})
+	if res.Status != "degraded" {
+		t.Errorf("want degraded, got %q (%s)", res.Status, res.Details)
+	}
+	if !strings.Contains(res.Details, `unknown key: "unknown_option"`) {
+		t.Errorf("want schema error in %q", res.Details)
+	}
+}
+
+func TestCheckConfig_InvalidSudoAuth(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "shmorby.yaml")
+	content := `provider: ollama
+tools:
+  sudo:
+    auth: file
+`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	res := CheckConfig(context.Background(), ProviderInfo{
+		ConfigFilePath: path,
+		ConfigValidator: func(string) error {
+			return fmt.Errorf("tools.sudo: password_file is required")
+		},
+	})
+	if res.Status != "degraded" {
+		t.Errorf("want degraded, got %q (%s)", res.Status, res.Details)
+	}
+	if !strings.Contains(res.Details, "password_file is required") {
+		t.Errorf("want sudo auth schema error in %q", res.Details)
+	}
+}
+
 // ── xdg ────────────────────────────────────────────────────────
 
 // TestCheckXDG_AllWritable ensures ok when all dirs writable.
@@ -601,11 +705,20 @@ func TestCheckConfig_InformationalModelWarning(t *testing.T) {
 	}
 	res := CheckConfig(context.Background(), ProviderInfo{
 		ConfigFilePath: path,
+		ConfigMissingFields: func(string) ([]string, error) {
+			return []string{"agent.default"}, nil
+		},
 	})
 	if res.Status != "ok" {
 		t.Errorf("want ok, got %q (%s)", res.Status, res.Details)
 	}
 	if !strings.Contains(res.Details, "model not set") {
 		t.Errorf("want model info in %q", res.Details)
+	}
+	if !strings.Contains(res.Details, "missing config fields") {
+		t.Errorf("want missing fields info in %q", res.Details)
+	}
+	if !strings.Contains(res.Details, "shmorby config migrate") {
+		t.Errorf("want migrate hint in %q", res.Details)
 	}
 }

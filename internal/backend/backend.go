@@ -9,6 +9,7 @@ import (
 
 	"shmorby/internal/execution"
 	"shmorby/internal/llm"
+	"shmorby/internal/secret"
 	"shmorby/internal/session"
 )
 
@@ -70,6 +71,7 @@ type Input struct {
 	Model             string
 	Override          string
 	PermissionHandler PermissionHandler
+	SecretHandler     secret.Handler
 }
 
 // PermissionRequest contains the context needed by a frontend approval
@@ -149,6 +151,7 @@ const (
 	EventSessionDeleted    EventType = "session.deleted"
 	EventInputAccepted     EventType = "input.accepted"
 	EventInputCancelled    EventType = "input.cancelled"
+	EventInputFailed       EventType = "input.failed"
 	EventExecutionStarted  EventType = "execution.started"
 	EventExecutionOutput   EventType = "execution.output"
 	EventExecutionEnded    EventType = "execution.ended"

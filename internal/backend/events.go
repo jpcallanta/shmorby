@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"shmorby/internal/xuuid"
+	"shmorby/internal/util"
 )
 
 const eventBufferSize = 128
@@ -40,7 +40,7 @@ func (h *Hub) Publish(event Event) error {
 	} else if !json.Valid(event.Data) {
 		return fmt.Errorf("invalid event data")
 	}
-	id, err := xuuid.New()
+	id, err := util.NewUUID()
 	if err != nil {
 		return fmt.Errorf("generate event ID: %w", err)
 	}

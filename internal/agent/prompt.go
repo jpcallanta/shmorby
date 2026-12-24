@@ -7,7 +7,7 @@ import (
 	"runtime"
 	"strings"
 
-	"shmorby/internal/fileread"
+	"shmorby/internal/util"
 	"shmorby/internal/xdg"
 )
 
@@ -64,7 +64,7 @@ func SystemPrompt(mode, scope, override, projectRoot string) (string, error) {
 	// Override replaces the embed body only; scope appendix stays.
 	if override != "" {
 		// Use size-limited read to prevent OOM from oversized files.
-		content, err := fileread.ReadFileLimited(override, 0)
+		content, err := util.ReadFileLimited(override, 0)
 		if err != nil {
 			return "", fmt.Errorf("read system-prompt file %q: %w", override, err)
 		}

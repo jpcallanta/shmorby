@@ -13,19 +13,12 @@ import (
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"shmorby/internal/config"
 	cmdexec "shmorby/internal/exec"
 )
 
-// MCPServerConfig defines a single MCP server. Servers run either as
-// a subprocess (command) or as a remote streamable HTTP endpoint (url).
-// Set exactly one of command or url.
-type MCPServerConfig struct {
-	Command string            `yaml:"command"`
-	Args    []string          `yaml:"args"`
-	Env     []string          `yaml:"env,omitempty"`
-	URL     string            `yaml:"url"`
-	Headers map[string]string `yaml:"headers,omitempty"`
-}
+// MCPServerConfig aliases config.MCPServerConfig for compatibility.
+type MCPServerConfig = config.MCPServerConfig
 
 // MCPManager manages MCP server processes and tool registration.
 type MCPManager struct {
@@ -76,7 +69,16 @@ func (m *MCPManager) startServer(
 	cfg MCPServerConfig,
 ) error {
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+
+	// newTransport passes ctx to exec.CommandContext, which kills the
+	// child on cancel, so the context must outlive startup. Shutdown
+	// owns it on success; only release it here when startup fails.
+	started := false
+	defer func() {
+		if !started {
+			cancel()
+		}
+	}()
 
 	transport, cmd, err := newTransport(ctx, cfg)
 	if err != nil {
@@ -149,6 +151,8 @@ func (m *MCPManager) startServer(
 	m.mu.Lock()
 	m.sessions[name] = ms
 	m.mu.Unlock()
+
+	started = true
 
 	return nil
 }

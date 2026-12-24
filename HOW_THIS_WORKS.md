@@ -13,15 +13,19 @@ between Ollama (local/free), OpenAI, OpenRouter, or OpenCode Zen with a
 config change.
 
 **Key distinction** from coding agents (OpenCode, Claude Code, Cursor):
-- Shell-first, not file-edit-first (default operate/diagnose/chat modes)
+- Shell-first prompt and workflow; operate advertises the full
+  registered tool set, including file tools, but does not steer the
+  model toward file editing
 - Operational scope (hosts, services, environments), not a git worktree
 - Artifacts are scripts and config files, not application code
 - Workflow reads as a sysadmin runbook, not an IDE session
 
-**Code mode** (`/agent code`): opt-in coding-agent mode that adds
-`file_read`, `file_edit`, `file_write`, `find`, and `grep` tools for
-reading, editing, writing, and searching codebases. Designed for software
-development tasks like code review, refactoring, and bug fixes.
+**Code mode** (`/agent code`): opt-in coding profile that narrows the
+advertised tools to `file_read`, `file_edit`, `file_write`, `find`,
+`grep`, `shell`, `task`, and web tools, and uses the coding prompt.
+File tools are also registered in operate mode (gated by their
+permissions); code mode's difference is the restricted profile and
+coding workflow.
 
 ---
 
@@ -52,7 +56,8 @@ development tasks like code review, refactoring, and bug fixes.
                    ▼
           Tool runner (shell | ssh | sudo | aws | find | task |
                        websearch | webfetch | file_read | file_edit |
-                       file_write | grep | mcp*)
+                       file_write | grep | ledger_get | ledger_set |
+                       mcp*)
 ```
 
 ### Package map
@@ -66,19 +71,22 @@ development tasks like code review, refactoring, and bug fixes.
 | `internal/agent` | Agent loop, modes, prompts, `/set` overrides, stdout fmt |
 | `internal/backend` | Frontend interface and stable event envelope |
 | `internal/app` | Shared in-process backend implementation |
+| `internal/herdr` | Optional Herdr pane state and session reporter |
 | `internal/tools` | Registry, schemas, permissions, find/task, file tools, MCP |
 | `internal/exec` | Unified Executor interface + OSExecutor (process-group isolation, context-aware pipe reads) |
 | `internal/session` | Message history + SQLite persistence/resume |
+| `internal/execution` | Durable execution rows, output paging, cancellation |
+| `internal/approval` | Persisted approval requests, decisions, expiry |
 | `internal/scope` | Load SCOPE.md + instructions |
-| `internal/tui` | Bubbletea TUI model, views, styles |
+| `internal/tui` | Bubbletea model, views, theme, overlays, render cache |
 | `internal/memory` | SQLite + chromem-go vector store |
 | `internal/context` | Token estimation, compression, offload |
 | `internal/audit` | SQLite audit store: runs, outputs, perms, subagents |
 | `internal/redact` | Secret-pattern redaction for persisted output/args |
-| `internal/fileread` | Size-limited file reads (10 MB) for config/scope |
+| `internal/secret` | Out-of-band credential prompt + source validation |
 | `internal/ledger` | Encrypted environment ledger (age + flock / LockFileEx) |
 | `internal/health` | Self-diagnostics (`shmorby doctor`) + `Degraded` wrapper |
-| `internal/xuuid` | Shared UUID v4 generator (crypto/rand) |
+| `internal/util` | Path expansion, size-limited reads, UUID generation |
 
 ### Backend event contract
 
@@ -103,7 +111,10 @@ contains the event-specific JSON payload.
 
 Defined types cover session, input, execution, approval, message, text and
 reasoning streams, tool, context-compaction, usage, and config lifecycle
-events. This channel is in-process only; it is not an HTTP or SSE API.
+events. `input.failed` marks a turn that ended with an ordinary error;
+`input.cancelled` marks a turn whose context ended, including cancellation
+or deadline. Both are terminal input events. This channel is in-process
+only; it is not an HTTP or SSE API.
 
 ---
 
@@ -116,8 +127,9 @@ The core loop (one "turn" per user message):
    or offload
 3. **Inject context** — scope docs, memory entries, agent prompt
 4. **LLM call** — with tools filtered by agent mode + permissions
-5. **Execute tool calls** — shell, ssh, sudo, aws, find, task,
-   websearch, webfetch (up to 20 iterations)
+5. **Execute tool calls** — selected tools (shell, ssh, sudo, aws,
+   find, task, file/search tools, ledger, websearch, webfetch; up to
+   20 iterations)
 6. **Append results**, goto step 2 if more tool calls
 7. **Text-only reply** — print; await next input
 8. **Tool error** — return structured error to model; don't crash
@@ -129,14 +141,16 @@ The core loop (one "turn" per user message):
 
 | Mode | Tools | Use case |
 |------|-------|----------|
-| **operate** | shell/ssh/sudo/aws, find, task, web*, mcp* | Infra mgmt |
-| **diagnose** | shell/ssh/sudo/aws, web* (read-only guard) | Inspection |
+| **operate** | all registered tools; shell-first prompt | Infra mgmt |
+| **diagnose** | shell/ssh/sudo/aws, ledger_get, web* (read-only) | Inspection |
 | **chat** | websearch*, webfetch* | Conversation |
-| **code** | file_read/file_edit/file_write, find, grep, shell, task, web* | Codebase work |
+| **code** | file/search tools, shell, task, web* (no infra) | Codebase work |
 
-*gated by config; sudo/aws/websearch/webfetch disabled by default;
-mcp tools only when `mcp.servers` configured; code mode file tools
-gated by `file_read`/`file_edit`/`file_write`/`grep` permissions
+*Gated by config and permissions; operate exposes every registered
+tool (including file and ledger tools); code mode filters out ssh,
+sudo, aws, ledger, and MCP tools. sudo/aws/websearch/webfetch are
+disabled by default; mcp tools exist only when `mcp.servers` is
+configured; file tools are gated by their individual permissions.
 
 Switch via `/agent operate`, `/agent diagnose`, `/agent chat`,
 `/agent code`, or Tab/Shift+Tab in TUI.
@@ -147,11 +161,14 @@ redirects to `/etc`, `chmod`/`chown` on sensitive paths, `eval`,
 `$()`/backtick command substitution containing mutating verbs, `xargs`
 piped to mutating verbs, `tee` to sensitive paths, and `curl`/`wget`
 piped to a shell. The guard applies to `shell`, `sudo`, and `ssh`
-tool invocations.
+tool invocations. It is a regex over the command text, so it does not
+inspect `aws` verbs or interpreter one-liners, and it cannot verify
+what an allowed command actually does; [SAFETY.md](SAFETY.md) lists the
+known gaps.
 
-**Project root anchoring** (code mode): the directory shmorby is
-launched from becomes the project root for file tools. File tools are
-confined to the root: paths resolving outside it are rejected unless
+**Project root anchoring (file tools)**: the directory shmorby is
+launched from becomes the project root for file and search tools. They
+are confined to the root: paths resolving outside it are rejected unless
 matched by `code.allowed_patterns`, and symlinks are evaluated so `../`
 + symlink escapes cannot bypass the boundary. Blocked patterns (`.git/`,
 `vendor/`, `node_modules/`, `.idea/`, `.vscode/`) are always rejected —
@@ -167,8 +184,8 @@ with `code.workdir` in config.
 
 **Runtime config overrides**: the `/set` command modifies config at runtime
 and propagates changes to affected components (provider, model, memory
-auto-capture, tool timeouts, logging level, TUI theme, permission
-presets/rules, context compression mode). Changes are applied
+auto-capture, tool timeouts, logging level, TUI theme, individual
+permission levels, context compression mode). Changes are applied
 immediately and reflected in the `/help` parameter listing.
 
 ---
@@ -204,15 +221,47 @@ the current turn; each covered call still gets an audit entry. Requests
 time out after five minutes and deny. Pending requests are expired and
 denied during startup recovery.
 
-**Audit trail**: every tool run, permission decision, and subagent
-dispatch is written to a SQLite database at
+### Sudo authentication
+
+`tools.sudo.auth` selects `passwordless` (default), `prompt`, `file`,
+or `askpass`. Approval is always evaluated first: a denied or timed-out
+approval never reaches the credential prompt. Password entry is
+authentication, not authorization.
+
+The sudo tool probes `sudo -n true`. If sudo reports that a password is
+required, the configured source supplies one credential, which is
+validated with `sudo -S -v` (or `sudo -A -v`) and then discarded. A
+second `sudo -n true` probe checks timestamp reuse under `LC_ALL=C`;
+the real command then uses `sudo -n` with the caller's locale
+unchanged. A single direct `-S`/`-A` fallback covers an expiry race.
+
+Prompt mode uses a masked TUI widget or REPL reader. The request
+carries only the tool, redacted command, and a fixed prompt; the
+response is never placed in model context, audit, sessions, memory,
+logs, argv, or the environment. Headless and piped REPLs fail closed;
+use `file` or `askpass` instead. File mode requires a regular 0600 file
+owned by the user. Askpass mode sets `SUDO_ASKPASS` only for the child
+and is the only mode where the password never enters Shmorby.
+
+Three consecutive rejected passwords trigger a 60-second backoff. The
+counter is in memory only.
+
+**Audit trail**: every permission decision, execution lifecycle event,
+and subagent dispatch is written to a SQLite database at
 `$XDG_DATA_HOME/shmorby/audit.db` (default
 `~/.local/share/shmorby/audit.db` on Unix,
-`%LOCALAPPDATA%\shmorby\audit.db` on Windows)
-with tool, args, exit code, duration, captured stdout/stderr (capped by
-`audit.output_capture_max_bytes`, default 64 KiB), and matched rule +
-decision + reason for permission checks, plus the approver, decision
-source, and scope. Secrets (AWS keys, Bearer
+`%LOCALAPPDATA%\shmorby\audit.db` on Windows).
+
+Tool-run records (tool, args, exit code, duration, captured
+stdout/stderr capped by `audit.output_capture_max_bytes`, default
+64 KiB) are written by the command and network tools only: `shell`,
+`ssh`, `sudo`, `aws`, `ledger_get`, `ledger_set`, `websearch`, and
+`webfetch`. `file_read`, `file_write`, `file_edit`, `grep`, `find`,
+`task`, and MCP-adapted tools write no tool-run record; their calls
+still produce permission and execution records, so the audit database
+cannot be used to reconstruct file access. Permission records also
+carry the matched rule, decision, reason, approver, decision source,
+and scope. Secrets (AWS keys, Bearer
 tokens, API keys, private keys, Slack/Stripe/npm/GitLab tokens, JWTs,
 DB connection strings, etc.) are redacted from output and args
 before storage via `internal/redact`. Query it with the `audit` CLI
@@ -448,17 +497,110 @@ Single `Provider` interface, 4 backends:
 Ollama embeddings support Matryoshka `dimensions` (64–768) via
 `memory.embedding.dimensions`; unset uses the model-native dimension.
 
+**OpenRouter transport (`openrouter.api`).** OpenRouter exposes Chat
+Completions at `/api/v1/chat/completions` and Responses at
+`/api/v1/responses`. `auto` (default) keeps Chat Completions because
+text models advertise both transports; `chat` and `responses` force a
+transport. Full `vendor/model` IDs and OpenRouter routing are
+preserved. Responses is stateless: requests always set `store: false`
+and never send `previous_response_id`. Both transports support
+streaming; per-model `models.<id>.reasoning_effort` applies to
+Responses and `models.<id>.api` overrides `openrouter.api`. Invalid
+transport and per-model effort values are rejected at provider
+construction.
+
+**OpenCode Zen transport (`opencode_zen.api`).** Zen and Go expose both
+Chat Completions and Responses. `auto` (default) selects Responses for
+models that require it (GPT-6 Astra/Cyber, GPT-6.1/6.2) and Chat
+Completions otherwise; `chat` and `responses` force a transport. The
+`opencode/` prefix routes to `/zen/v1/...` and `opencode-go/` routes to
+`/zen/go/v1/...`, stripping the prefix from the model ID. Go inference
+requests require `X-Opencode-Session` and fail before HTTP when it is
+missing. Responses requests always set `store: false`, honor
+`models.<id>.reasoning_effort` as `reasoning.effort` (the global
+`openai.reasoning_effort` does not apply), and stream through the same
+Responses SSE event mapper as OpenAI. Chat Completions streams through
+the shared Chat SSE mapper. `models.<id>.api` overrides
+`opencode_zen.api`. With `chat` forced, tool requests for
+Responses-only models fail before HTTP, and model info reports tools
+unsupported. Invalid per-model effort values are rejected at provider
+construction.
+
+**OpenAI tool transport (`openai.api`).** OpenAI has two request APIs.
+`auto` (default) picks one per model; `chat` forces Chat Completions;
+`responses` forces the Responses API. At provider construction, any
+other `api` value, an invalid `openai.reasoning_effort`, or an invalid
+`models.<id>.reasoning_effort` / `models.<id>.api` is rejected.
+`models.<id>.api` overrides `openai.api` for that model.
+
+| Model family | `auto` tool transport |
+|---|---|
+| GPT-5.4/5.5/5.6, GPT-6 Sol/Luna | Chat Completions, `effort: none` |
+| GPT-6 Astra/Cyber, GPT-6.1/6.2 | Responses |
+| Any other `gpt-6*` | Responses |
+| All other models | Chat Completions, provider default |
+
+Model matching strips a vendor prefix, lowercases, and requires a
+`-`, `.`, or `_` boundary; the longest matching prefix wins. On Chat
+Completions with tools, the first family sends
+`reasoning_effort: "none"` when no override is set, because those
+models cannot combine tools with reasoning effort. With `api: chat`, a
+tool request for a Responses-only model fails before HTTP with an
+actionable error, and the provider maps OpenAI's 400
+`reasoning_effort` rejection to the same guidance.
+
+Reasoning effort resolves per request: `models.<id>.reasoning_effort`
+(exact request model, then bare name) wins over
+`openai.reasoning_effort`; neither is set for most models by default.
+The value is sent as `reasoning_effort` on Chat Completions and as
+`reasoning.effort` on Responses.
+
+**Azure OpenAI v1 (`openai.platform`).** `platform: azure` reuses the
+OpenAI provider with Azure paths and auth. The base URL may be the
+resource endpoint or include `/openai/v1`; it is normalized before
+`/openai/v1/chat/completions` or `/openai/v1/responses` is appended.
+Deployment names are sent unchanged as the model ID, so `model` must be
+the deployment name. `auth: api_key` (default for Azure) sends the
+`api-key` header; `auth: bearer` sends `Authorization: Bearer` with a
+pre-issued Entra token from `openai.api_key` or `openai.api_key_env`.
+Automatic Entra token acquisition and refresh is not implemented. The
+v1 preset never sends a dated `api-version` query parameter; older API
+versions and preview endpoints that require one are out of scope.
+Azure's model endpoint does not report a context window, so set
+`models.<deployment>.context_window` (and optionally
+`max_output_tokens`) for deployment names that are not known OpenAI
+model IDs.
+
+Responses requests map the internal message list to `instructions`
+plus `input` items (`function_call` / `function_call_output` for tool
+turns, `input_image` data URLs for images), flatten tool definitions,
+send `max_output_tokens`, and always set `store: false`. Streaming
+maps `response.output_text.delta` to text,
+`response.reasoning_summary_text.delta`/`response.reasoning_text.delta`
+to reasoning, emits each function call once, then emits usage and
+done. Non-streaming requests retry transient 429/500/502/503 responses
+up to three attempts; a failed or incomplete response is an error
+unless the only reason is `max_output_tokens` (reported as finish
+reason `length`).
+
 **Model info resolution** (cached, API-first):
 1. Cache
 2. Provider API call (live fetch)
-3. OpenAI only: builtin registry of known model context windows (the
-   `/v1/models/{model}` API does not return `context_length`)
+3. OpenAI only: builtin registry of known context and max-output
+   windows (`/v1/models/{model}` omits `context_length`); GPT-6 IDs
+   fall back to this registry when the API query fails
 4. Config override (`models.<name>.context_window`)
 5. Fallback: `context.fallback_context_window` (default 128000)
 
 Fallback guesses are cached but re-checked against config overrides on
 every lookup, so a later `models.<name>.context_window` override still
 applies.
+
+Tool capability is transport-specific, so OpenAI recomputes
+`SupportsTools`/`ToolCalling` on every `ModelInfo` call instead of
+caching it; the shared cache stores provider-neutral metadata. The TUI
+shows this in `/context model` (live fetch, 5s timeout) and warns on a
+`/model` switch when the selected transport cannot call tools.
 
 **Vision capability resolution** (`resolveVision` in
 `internal/llm/modelinfo.go`):
@@ -467,8 +609,8 @@ applies.
 2. Provider-reported value (Ollama reads `capabilities` from
    `/api/show`)
 3. Known-family heuristic on the name prefix (`gpt-4o*`, `gpt-4.1*`,
-   `gpt-5*`, `o3`, `o4-mini`, `claude-*`, `gemini-*`, `llava*`,
-   `qwen2.5vl*`, `qwen3vl*`, `minicpm-v*`)
+   `gpt-5*`, `gpt-6*`, `o3`, `o4-mini`, `claude-*`, `gemini-*`,
+   `llava*`, `qwen2.5vl*`, `qwen3vl*`, `minicpm-v*`)
 4. Unknown → false; attaching an image to a non-vision model fails
    before any request, pointing at `/model`
 
@@ -478,12 +620,23 @@ context-window map (`mimo-v2.5`, `mimo-v2.5-free`,
 `deepseek-v4-flash-vision-exp`; `mimo-v2.5-pro` is deliberately
 false — prefix rules cannot distinguish it).
 
-**Model listing**: providers optionally implement `ModelLister`
-(openai, openrouter, ollama, opencode_zen), which bare `/model` uses
-to print the platform catalog with context windows
-(`ModelSummary.FormatSummary`), capped at 50 entries with a 5s
-lookup timeout; providers without it show only the current model
-line.
+**Model selector**: providers optionally implement `ModelLister`
+(openai, openrouter, ollama, opencode_zen). The TUI's `/model`,
+`/platform`, and `Ctrl+O` open a shared Platform/Model picker. The Platform
+pane exposes `opencode-go` as a route under the `opencode_zen` provider.
+Catalog requests run asynchronously with a 5s timeout, filter the full
+catalog, and display only the rows that fit the viewport. The current model
+stays pinned when it is absent from the catalog. A conditional Reasoning
+pane uses `llm.ReasoningOptions`; selection applies provider, model, and
+per-model effort together through `ConfigOverrider.SetMany`. Go catalog rows
+retain the `opencode-go/` prefix so selection preserves that route. Direct
+`/model <id>` and `/platform <name>` remain available. Live values are
+committed together. Persistence uses the existing per-key writer,
+so a write failure can leave a partial YAML update while reporting
+`applied; NOT saved`. `models["<id>"].reasoning_effort` is the only dynamic
+`models.*` key applied live by `/set` or `/unset`; these commands require a
+`ConfigOverrider` with a live provider reference. Other model overrides remain
+restart-bound.
 
 ---
 
@@ -520,71 +673,62 @@ Windows path registry (via `internal/xdg/dirs_windows.go`):
 
 ---
 
-## 11. Runtime Config Overrides (`/set`)
+## 11. Runtime Config Updates
 
-The `/set <param> <value>` command modifies config at runtime and
-propagates changes to live components without restarting. Provider and
-API-key switches are also available as `/platform <name>` and
-`/apikey` slash commands. `/apikey` always reads the key from a
-masked prompt (any inline argument is ignored); prefer it over
-`/set apikey <key>`, which keeps the key visible on screen and in
-terminal scrollback.
+The configuration key registry is shared by `/set`, `/unset`, `shmorby
+config get/set/unset/path`, and `/help`. Every YAML path is accepted:
+scalars and string lists use typed YAML values; maps and objects accept
+inline YAML, for example:
 
-**Overrideable parameters:**
+```text
+/set tools.timeout 90
+/set scope.workdir /srv/infra
+/set --yaml mcp.servers.db '{command: npx, args: ["-y", pkg]}'
+/unset tui.theme
+shmorby config get context.threshold --origin
+shmorby config path
+```
 
-| Param | Type | Example |
-|-------|------|---------|
-| `provider` | string | `/set provider openai` |
-| `model` | string | `/set model gpt-4o` |
-| `apikey` | string | `/set apikey sk-proj-...` |
-| `agent.default` | string | `/set agent.default diagnose` |
-| `agent.max_tool_iterations` | int | `/set agent.max_tool_iterations 30` |
-| `agent.shell` | string | `/set agent.shell bash` |
-| `tools.timeout` | int | `/set tools.timeout 60` |
-| `tools.shell.enabled` | bool | `/set tools.shell.enabled false` |
-| `tools.sudo.enabled` | bool | `/set tools.sudo.enabled true` |
-| `tools.aws.enabled` | bool | `/set tools.aws.enabled true` |
-| `permission.shell` | string | `/set permission.shell deny` |
-| `permission.ssh` | string | `/set permission.ssh allow` |
-| `permission.sudo` | string | `/set permission.sudo deny` |
-| `permission.aws` | string | `/set permission.aws deny` |
-| `permission.find` | string | `/set permission.find deny` |
-| `permission.file_read` | string | `/set permission.file_read allow` |
-| `permission.file_edit` | string | `/set permission.file_edit ask` |
-| `permission.file_write` | string | `/set permission.file_write ask` |
-| `permission.grep` | string | `/set permission.grep allow` |
-| `permission.interactive` | bool | `/set permission.interactive false` |
-| `memory.auto_capture` | bool | `/set memory.auto_capture false` |
-| `context.mode` | string | `/set context.mode aggressive` |
-| `context.enabled` | bool | `/set context.enabled false` |
-| `context.threshold` | float | `/set context.threshold 0.9` |
-| `context.offload_to_memory` | bool | `/set context.offload_to_memory false` |
-| `tui.fullscreen` | bool | `/set tui.fullscreen true` (restart to apply) |
-| `tui.mouse` | bool | `/set tui.mouse true` (restart to apply) |
-| `tui.theme` | string | `/set tui.theme catppuccin-latte` |
-| `tui.glamour.enabled` | bool | `/set tui.glamour.enabled false` |
-| `tui.logging.enabled` | bool | `/set tui.logging.enabled false` |
-| `tui.logging.default_level` | string | `/set …debug` |
+A successful change is persisted to the YAML file selected in this order:
+`--config`, an existing `./shmorby.yaml`, then the user config file.
+`--file` explicitly selects a target. The system config is never writable.
+The patch changes only the requested YAML node, preserving unrelated
+comments, blank lines, indentation, key order, and line endings. Writes use
+a sibling OS lock and atomic replacement. If the file changed since load,
+a change to the same key is rejected unless `--force`; unrelated edits are
+preserved. A failed disk write does not undo a successful live update and
+reports `applied; NOT saved`.
 
-**Propagation**: `ConfigOverrider` (in `internal/agent/setter.go`) writes
-the new value into the shared `config.Config` struct and calls component
-setters (provider swap, log level, memory toggle, etc.) so changes take
-effect immediately. The updated state is reflected in the `/help` overlay's
-CONFIG PARAMETERS section.
+Live keys update the relevant components immediately. Other keys are
+persisted and marked `restart to apply` in the response and `/help`.
+`/set --session <path> <value>` opts out of persistence. Literal secrets
+are session-only unless `/set --save` is explicit; `config set` is itself
+an explicit save. Secret values are never shown in help or included in
+audit records or `config.updated` events. Secret-bearing files use mode
+`0600`; newly created config directories use mode `0700`.
 
-**Restart-required**: provider API keys/base URLs (`openai.api_key`,
-`ollama.base_url`, ...), `scope.*`, `memory.db_path`/`max_entries`/
-`embedding.*`, `context.summary_*`/`fallback_context_window`/
-`max_tool_output_*`/`min_messages_to_compress`, `models.*`,
-`permission.presets`/`permission.rules`, `tui.nav.*`,
-`tui.theme_files`, `tui.fullscreen` (alt-screen is fixed at program
-start), and `tui.mouse` (mouse mode is fixed at program creation)
-only take effect on restart. Provider/model/apikey changes recreate the LLM
-provider on the fly; theme/logging/memory toggles apply instantly.
+Provider, model, and agent changes also update session metadata. New
+sessions use YAML defaults; resumed sessions prefer their stored metadata.
+Configuration remains in YAML. SQLite is used for sessions, executions,
+approvals, audit, and memory, not as a second config store.
 
 ---
 
 ## 12. TUI Design (bubbletea)
+
+The optional Herdr reporter subscribes to the same backend events used by
+the TUI and REPL:
+
+```text
+input.accepted                 -> working
+approval.requested             -> blocked (tool name only)
+approval.decided/approval.expired -> working
+message.created                -> idle
+input.cancelled/input.failed   -> idle
+```
+
+Herdr reporting is asynchronous and only active when `HERDR_ENV=1` and
+its pane and binary environment variables are set.
 
 Bottom-anchored layout, inspired by Claude Code CLI and OpenCode:
 
@@ -605,11 +749,27 @@ Bottom-anchored layout, inspired by Claude Code CLI and OpenCode:
 - Collapsible thinking block (`ctrl+t`)
 - Collapsible log section (`ctrl+l`) — slog entries in viewport
 - Slash-command autocomplete, command palette (`ctrl+p`)
-- Reverse-i-search (`ctrl+r`) through input history
-- @-reference autocomplete (hostnames, services, paths)
+- Reverse-i-search (`ctrl+r`, `ctrl+s` cycles backward)
+- Reserved @-reference hooks (`tui.nav.references` is parsed but no
+  sources are populated yet)
 - !-prefixed raw shell commands (bypass LLM)
 - Multi-session tab bar
 - Scroll acceleration, selection copy/paste
+- Single overlay priority table (`halt > help > permission > secret >
+  palette > search > completion`) drives key routing, render order,
+  and height; help replaces the frame
+- Per-entry render cache keyed by viewport width and selection state;
+  only changed entries re-render, and cached line spans resolve
+  drag-copy selections
+- Inline mode commits finished output to the terminal's native
+  scrollback: entries that leave the top of the viewport are printed
+  once (`tea.Println`) and dropped from the live frame, so tmux/herdr
+  copy mode, wheel scroll, and the outer terminal's pager can reach
+  the transcript. The frame stays exactly one screen tall, so the
+  renderer's scroll math is unchanged
+- `tui.fullscreen` runs on the alternate screen, which has no
+  scrollback; `/tui` (and `/set tui.fullscreen`) switch screens live
+  with `tea.EnterAltScreen`/`tea.ExitAltScreen`
 - Multiplexer/remote-friendly input: `ctrl+j` (and `shift+enter` where
   the terminal reports extended keys) inserts a newline without
   submitting, for tmux/Screen/SSH setups that cannot distinguish
@@ -634,23 +794,31 @@ Bottom-anchored layout, inspired by Claude Code CLI and OpenCode:
 
 ## 13. Tools
 
-Ops-oriented core, with file tools available in `code` mode:
+Ops-oriented core; file and search tools are also registered in
+operate mode:
 
 | Tool | Args | Notes |
 |------|------|-------|
-| shell | command, cwd, timeout | 120s, trunc >64KiB, 100MiB hard stream cap |
+| shell | command, cwd, timeout | 120s default; 100 MiB stream cap |
 | ssh | host, user, command | Key-based, `BatchMode=yes` |
-| sudo | command | Requires `sudo -n`, gated by config |
+| sudo | command | Auth via `tools.sudo.auth`; gated by config |
 | aws | args array | Respects AWS env, gated by config |
 | find | path, pattern, type, max_depth | Glob search, no shell find; anchored to project root |
 | task | tasks[], parallel | Subagent dispatch; own session + inherited perms |
 | websearch | query, max_results | SearXNG or Exa backend |
 | webfetch | url, max_bytes | HTTP fetch; SSRF guard; max 64 KiB |
+| ledger_get | section | Read-only ledger read (diagnose/operate) |
+| ledger_set | section, data | Redacted ledger write (operate) |
 | mcp tools | server-defined | `<server>_<tool>` from `mcp.servers` |
-| file_read | path, offset, limit | Line-numbered reads; anchored to project root (code mode) |
-| file_edit | path, old, new | Single-occurrence string replacement; anchored to project root (code mode) |
-| file_write | path, content | Create/overwrite with parent-dir creation; anchored to project root (code mode) |
-| grep | pattern, path, include | Regex content search; anchored to project root; 500-result cap (code mode) |
+| file_read | path, offset, limit | Line-numbered reads (operate/code) |
+| file_edit | path, old, new | Single-occurrence replacement (operate/code) |
+| file_write | path, content | Create/overwrite; parent dirs (operate/code) |
+| grep | pattern, path, include | Regex search; 500-result cap (operate/code) |
+
+`shell`, `ssh`, `sudo`, and `aws` output is capped by
+`context.max_tool_output_bytes` (0 = unlimited); the hard stream buffer
+is 100 MiB. File and search tools resolve paths against the project
+root.
 
 ### Subagents (`task` tool)
 
@@ -683,7 +851,9 @@ tool as `<server>_<tool>`. Each server is either a subprocess
 Header values support `${VAR}` env substitution so secrets stay out of
 the config file and are never logged. Gated by `permission.mcp` (default
 `ask`). Servers that send `tools/list_changed` notifications are
-re-listed automatically. Shut down cleanly on exit.
+re-listed automatically. Subprocess servers stay alive for the
+session: the context owning the child is only cancelled on startup
+failure, so `Shutdown` (and process exit) is what ends the server.
 
 The OpenAI provider caps each request at 128 tools (a platform limit),
 keeping built-in tools ahead of MCP tools and logging when excess
@@ -808,9 +978,9 @@ compact "Known environment (ledger):" block is formatted and injected
 into the system prompt (after memory context), budgeted by
 `ledger.context_budget` (default 2048 bytes; `0` = unlimited). This
 gives new sessions immediate access to discovered facts without
-re-discovery. `ledger.enabled` is read at startup: toggling it via
-`/set` requires a restart (tools are registered and context is
-precomputed when the session starts).
+re-discovery. `ledger.enabled` is read at startup and is not
+overrideable via `/set`: edit the config and restart (tools are
+registered and context is precomputed when the session starts).
 
 **Size caps**: max 64 KB JSON per section, max 100 sections. Oversized
 writes fail with a clear error instead of corrupting the ledger.
@@ -828,12 +998,15 @@ confusing downstream failure.
 
 **Package `internal/health`**:
 
-- **Preflights**: `sudo -n true`, ssh reachability (`LookPath` +
+- **Preflights**: `sudo -n true` (then mode-aware readiness for
+  `prompt`/`file`/`askpass` without validating credentials), ssh
+  reachability (`LookPath` +
   `ssh -V`), provider API reachability (ollama/openai/openrouter
   base URLs), web fetch (`https://example.com`), local exec sanity
-  (`echo ok`), and aws CLI presence. `shmorby doctor` runs all on
-  demand and prints a table (`CHECK  STATUS  DURATION  DETAILS`);
-  non-zero exit when any check is degraded/missing.
+  (`echo ok`), and aws CLI presence. `shmorby doctor` also runs the
+  memory, ledger, audit, config, and XDG integrity checks, prints a
+  table (`CHECK  STATUS  DURATION  DETAILS`) on demand, and exits
+  non-zero when any check is degraded/missing.
 - **Normalized failure**: `Degraded{Tool string; Reason string; ` +
   `Duration time.Duration}` wraps external-call sites: `OSExecutor.Run`
   (`internal/exec/exec.go`), `SSHTool.Run`, `AWSTool`, `SudoTool`,
@@ -861,14 +1034,20 @@ confusing downstream failure.
   project root for file tools; paths outside the root are blocked unless
   allowlisted via `code.allowed_patterns`. Blocked patterns (.git/, etc.)
   are always rejected. `file_read` rejects non-regular/oversized files;
-  `file_edit` writes atomically. Operate/diagnose modes remain rootless
-  (run from anywhere).
+  `file_edit` writes atomically. Operate/diagnose shell work remains
+  rootless (run from anywhere); `find` searches are confined to the
+  project root whenever the tool is enabled.
 - **API-fetched model info**: context windows adapt to the actual model,
   no hardcoding (exception: OpenAI ships a builtin registry of known
   context windows because its API omits `context_length`; Ollama
   similarly omits `context_length` for most models)
 - **Local-first memory**: SQLite + chromem-go, no external services, no
   data leaks
+- **Explicit provider transport routing**: OpenAI, OpenRouter, and
+  OpenCode Zen select Chat Completions or Responses by config and
+  model capability instead of guessing from errors; Responses requests
+  set `store: false`, and tool capability is validated before the
+  request
 - **Glob-based permission rules**: familiar pattern, expressive without
   regex complexity
 

@@ -5,7 +5,7 @@ import (
 	"log/slog"
 
 	"shmorby/internal/tools"
-	"shmorby/internal/xuuid"
+	"shmorby/internal/util"
 )
 
 // WithInputID returns a context carrying a client-generated input
@@ -30,7 +30,7 @@ func ensureInputID(
 		return ctx, id
 	}
 
-	id, err := xuuid.New()
+	id, err := util.NewUUID()
 	if err != nil {
 		slog.Warn("generate input id failed", "err", err)
 

@@ -13,7 +13,7 @@ import (
 	"unicode/utf8"
 
 	"shmorby/internal/redact"
-	"shmorby/internal/xuuid"
+	"shmorby/internal/util"
 )
 
 // ErrNotRunning is returned when cancelling an execution that is not
@@ -66,7 +66,7 @@ func NewManager(rec Recorder) *Manager {
 func (m *Manager) Begin(
 	ctx context.Context, n New,
 ) (*Handle, error) {
-	id, err := xuuid.New()
+	id, err := util.NewUUID()
 	if err != nil {
 		return nil, fmt.Errorf("execution id: %w", err)
 	}

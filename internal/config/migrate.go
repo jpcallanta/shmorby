@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
-	"shmorby/internal/fileread"
+	"shmorby/internal/util"
 )
 
 // Migrate reads a legacy config file, merges in any missing default fields
@@ -25,7 +25,7 @@ import (
 // represent “unset” stay omitted to keep the file lean; see
 // filterZeroValues for the inclusion rule.
 func Migrate(src, dst string) error {
-	data, err := fileread.ReadFileLimited(src, 0)
+	data, err := util.ReadFileLimited(src, 0)
 	if err != nil {
 		return fmt.Errorf("read source: %w", err)
 	}
@@ -57,10 +57,12 @@ func Migrate(src, dst string) error {
 		return fmt.Errorf("parse defaults YAML: %w", err)
 	}
 
-	// Resolve past DocumentNode and merge recursively
+	// Resolve past DocumentNode and migrate renamed fields before
+	// merging defaults.
 	origMap := resolveMapping(&original)
 	defMap := resolveMapping(&defaultNode)
 	if origMap != nil && defMap != nil {
+		migrateRenamedFields(origMap, defMap)
 		mergeNodes(origMap, defMap)
 	}
 
@@ -98,49 +100,18 @@ func Migrate(src, dst string) error {
 
 // DryMigrate reports which fields (including nested) would be added but
 // writes nothing.
-// Uses size-limited reads to prevent OOM from oversized files.
-// Output is sorted for stable CI gating; type mismatches (user scalar
-// vs default mapping) are reported as missing with a type hint.
+// Output is sorted for stable CI gating; type mismatches are reported with
+// a type hint.
 func DryMigrate(src, dst string) error {
-	data, err := fileread.ReadFileLimited(src, 0)
+	missing, err := MissingConfigFields(src)
 	if err != nil {
-		return fmt.Errorf("read source: %w", err)
+		return err
 	}
-
-	var original yaml.Node
-
-	if len(bytes.TrimSpace(data)) > 0 {
-		if err := yaml.Unmarshal(data, &original); err != nil {
-			return fmt.Errorf("parse source YAML: %w", err)
-		}
-	} else {
-		original.Kind = yaml.DocumentNode
-		original.Content = []*yaml.Node{{Kind: yaml.MappingNode}}
-	}
-
-	defaults := DefaultConfig()
-	defaultData, err := yaml.Marshal(filterZeroValues(reflect.ValueOf(defaults)))
-	if err != nil {
-		return fmt.Errorf("marshal defaults: %w", err)
-	}
-
-	var defaultNode yaml.Node
-
-	if err := yaml.Unmarshal(defaultData, &defaultNode); err != nil {
-		return fmt.Errorf("parse defaults YAML: %w", err)
-	}
-
-	origMap := resolveMapping(&original)
-	defMap := resolveMapping(&defaultNode)
-	missing := findMissingKeys(origMap, defMap)
-
-	sort.Strings(missing)
 
 	if len(missing) > 0 {
 		fmt.Println("Missing fields that would be added:")
-
-		for _, k := range missing {
-			fmt.Printf("  + %s\n", k)
+		for _, key := range missing {
+			fmt.Printf("  + %s\n", key)
 		}
 	} else {
 		fmt.Println("No missing fields — config is up to date.")
@@ -149,12 +120,174 @@ func DryMigrate(src, dst string) error {
 	return nil
 }
 
+// MissingConfigFields returns sorted default-backed paths absent from a file.
+func MissingConfigFields(path string) ([]string, error) {
+	data, err := util.ReadFileLimited(path, 0)
+	if err != nil {
+		return nil, fmt.Errorf("read source: %w", err)
+	}
+
+	var original yaml.Node
+	if len(bytes.TrimSpace(data)) > 0 {
+		if err := yaml.Unmarshal(data, &original); err != nil {
+			return nil, fmt.Errorf("parse source YAML: %w", err)
+		}
+	} else {
+		original.Kind = yaml.DocumentNode
+		original.Content = []*yaml.Node{{Kind: yaml.MappingNode}}
+	}
+
+	defaultData, err := yaml.Marshal(
+		filterZeroValues(reflect.ValueOf(DefaultConfig())),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("marshal defaults: %w", err)
+	}
+
+	var defaultNode yaml.Node
+	if err := yaml.Unmarshal(defaultData, &defaultNode); err != nil {
+		return nil, fmt.Errorf("parse defaults YAML: %w", err)
+	}
+
+	missing := findMissingKeys(
+		resolveMapping(&original), resolveMapping(&defaultNode),
+	)
+	sort.Strings(missing)
+
+	return missing, nil
+}
+
+// Migrates known renamed sections before default fields are merged.
+func migrateRenamedFields(original, defaults *yaml.Node) {
+	originalTUI := mappingValue(original, "tui")
+	defaultsTUI := mappingValue(defaults, "tui")
+	renameMappingKey(originalTUI, defaultsTUI, "navigation", "nav")
+}
+
+// Renames a legacy key and drops it after merging its values.
+func renameMappingKey(
+	mapping, defaults *yaml.Node, oldName, newName string,
+) {
+	oldKeyIndex, oldValue := mappingEntry(mapping, oldName)
+	if oldKeyIndex < 0 {
+		return
+	}
+
+	newKeyIndex, newValue := mappingEntry(mapping, newName)
+	if newKeyIndex < 0 {
+		mapping.Content[oldKeyIndex].Value = newName
+		return
+	}
+
+	mapping.Content[newKeyIndex+1] = mergeRenamedValue(
+		oldValue, newValue, mappingValue(defaults, newName),
+	)
+	copyNodeComments(mapping.Content[newKeyIndex], mapping.Content[oldKeyIndex])
+	mapping.Content = append(
+		mapping.Content[:oldKeyIndex],
+		mapping.Content[oldKeyIndex+2:]...,
+	)
+}
+
+// Keeps current custom values and replaces defaults with custom legacy values.
+func mergeRenamedValue(
+	legacy, current, defaults *yaml.Node,
+) *yaml.Node {
+	if legacy.Kind == yaml.MappingNode && current.Kind == yaml.MappingNode {
+		for i := 0; i < len(legacy.Content)-1; i += 2 {
+			key := legacy.Content[i]
+			if key.Kind != yaml.ScalarNode {
+				continue
+			}
+
+			currentKeyIndex, currentValue := mappingEntry(current, key.Value)
+			if currentKeyIndex < 0 {
+				current.Content = append(
+					current.Content, key, legacy.Content[i+1],
+				)
+				continue
+			}
+
+			current.Content[currentKeyIndex+1] = mergeRenamedValue(
+				legacy.Content[i+1], currentValue,
+				mappingValue(defaults, key.Value),
+			)
+			copyNodeComments(
+				current.Content[currentKeyIndex], key,
+			)
+		}
+
+		return current
+	}
+
+	if yamlNodesEqual(current, defaults) &&
+		!yamlNodesEqual(legacy, defaults) {
+		return legacy
+	}
+
+	return current
+}
+
+// Returns the nested mapping value for key.
+func mappingValue(mapping *yaml.Node, key string) *yaml.Node {
+	_, value := mappingEntry(mapping, key)
+	return value
+}
+
+// Returns the key index and value node for key.
+func mappingEntry(mapping *yaml.Node, key string) (int, *yaml.Node) {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return -1, nil
+	}
+
+	for i := 0; i < len(mapping.Content)-1; i += 2 {
+		if mapping.Content[i].Kind == yaml.ScalarNode &&
+			mapping.Content[i].Value == key {
+			return i, mapping.Content[i+1]
+		}
+	}
+
+	return -1, nil
+}
+
+// Copies comments from src when dst has none.
+func copyNodeComments(dst, src *yaml.Node) {
+	if dst.HeadComment == "" {
+		dst.HeadComment = src.HeadComment
+	}
+	if dst.LineComment == "" {
+		dst.LineComment = src.LineComment
+	}
+	if dst.FootComment == "" {
+		dst.FootComment = src.FootComment
+	}
+}
+
+// Reports whether two YAML nodes have identical structure and values.
+func yamlNodesEqual(left, right *yaml.Node) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	if left.Kind != right.Kind || left.Tag != right.Tag ||
+		left.Value != right.Value || len(left.Content) != len(right.Content) {
+		return false
+	}
+
+	for i := range left.Content {
+		if !yamlNodesEqual(left.Content[i], right.Content[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
 // ValidateFile validates a config file for common issues:
 // provider, agent, permission levels, context mode, timeout values,
 // required paths, and unknown top-level keys.
 // Uses size-limited reads to prevent OOM from oversized files.
 func ValidateFile(path string) error {
-	data, err := fileread.ReadFileLimited(path, 0)
+	data, err := util.ReadFileLimited(path, 0)
 	if err != nil {
 		return fmt.Errorf("read file: %w", err)
 	}
@@ -208,25 +341,50 @@ func ValidateFile(path string) error {
 
 	// Timeouts — must be non-negative
 	if cfg.Tools.Timeout < 0 {
-		errs = append(errs, fmt.Sprintf("tools.timeout must be >= 0, got %d", cfg.Tools.Timeout))
+		errs = append(errs, fmt.Sprintf(
+			"tools.timeout must be >= 0, got %d", cfg.Tools.Timeout,
+		))
 	}
 	if cfg.OpenAI.Timeout < 0 {
-		errs = append(errs, fmt.Sprintf("openai.timeout must be >= 0, got %d", cfg.OpenAI.Timeout))
+		errs = append(errs, fmt.Sprintf(
+			"openai.timeout must be >= 0, got %d", cfg.OpenAI.Timeout,
+		))
+	}
+
+	// OpenAI platform preset and auth selection
+	if err := ValidateOpenAIPlatform(
+		cfg.OpenAI.Platform, cfg.OpenAI.BaseURL,
+	); err != nil {
+		errs = append(errs, err.Error())
+	}
+	if err := ValidateOpenAIAuth(
+		cfg.OpenAI.Platform, cfg.OpenAI.Auth,
+	); err != nil {
+		errs = append(errs, err.Error())
 	}
 
 	// Remote providers need an API key
 	switch cfg.Provider {
 	case "openrouter":
 		if cfg.OpenRouter.APIKey == "" {
-			errs = append(errs, "openrouter.api_key is empty (required for openrouter provider)")
+			errs = append(errs,
+				"openrouter.api_key is empty (required for "+
+					"openrouter provider)",
+			)
 		}
 	case "opencode_zen":
 		if cfg.OpencodeZen.APIKey == "" {
-			errs = append(errs, "opencode_zen.api_key is empty (required for opencode_zen provider)")
+			errs = append(errs,
+				"opencode_zen.api_key is empty (required for "+
+					"opencode_zen provider)",
+			)
 		}
 	case "openai":
 		if cfg.OpenAI.APIKey == "" && cfg.OpenAI.APIKeyEnv == "" {
-			errs = append(errs, "openai.api_key and openai.api_key_env are both empty (need one for openai provider)")
+			errs = append(errs,
+				"openai.api_key and openai.api_key_env are both empty "+
+					"(need one for openai provider)",
+			)
 		}
 	}
 
@@ -238,6 +396,16 @@ func ValidateFile(path string) error {
 	// Audit DB path
 	if cfg.Audit.Enabled && cfg.Audit.DBPath == "" {
 		errs = append(errs, "audit.db_path is empty but audit is enabled")
+	}
+
+	// Sudo authentication
+	if err := ValidateSudoAuthConfig(
+		cfg.Tools.Sudo.Auth,
+		cfg.Tools.Sudo.PasswordFile,
+		cfg.Tools.Sudo.Askpass,
+		cfg.Tools.Sudo.Enabled,
+	); err != nil {
+		errs = append(errs, "tools.sudo: "+err.Error())
 	}
 
 	// Unknown top-level keys — spec §339-348

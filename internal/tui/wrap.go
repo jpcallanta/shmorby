@@ -2,7 +2,11 @@ package tui
 
 import "strings"
 
-// wrapText word-wraps text to a given width.
+// wrapText word-wraps plain text to a given width.
+//
+// It operates on bytes, so it is only safe for ANSI-free, single-width
+// text. Rendered markdown or anything containing escape sequences or wide
+// runes must not be passed through it.
 func wrapText(text string, width int) string {
 	if width <= 0 {
 		return text

@@ -16,30 +16,23 @@ import (
 
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/textarea"
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"shmorby/internal/agent"
 	"shmorby/internal/approval"
 	"shmorby/internal/backend"
+	"shmorby/internal/config"
 	ctxcomp "shmorby/internal/context"
 	"shmorby/internal/exec"
 	"shmorby/internal/execution"
 	"shmorby/internal/llm"
 	"shmorby/internal/memory"
+	"shmorby/internal/secret"
 	"shmorby/internal/session"
 	"shmorby/internal/tools"
-	tuicl "shmorby/internal/tui/clipboard"
-	tuicompl "shmorby/internal/tui/completion"
 	"shmorby/internal/tui/history"
-	"shmorby/internal/tui/navigation"
-	"shmorby/internal/tui/palette"
-	tuirender "shmorby/internal/tui/render"
-	"shmorby/internal/tui/sessiontab"
-	"shmorby/internal/tui/spinner"
-	"shmorby/internal/tui/styles"
-	tuivp "shmorby/internal/tui/viewport"
 	"shmorby/internal/util"
-	"shmorby/internal/xuuid"
 )
 
 // Messages sent through the Bubbletea update loop.
@@ -79,6 +72,9 @@ type executionCancelMsg struct {
 // settleMsg signals that the stream settle timer has expired.
 type settleMsg struct{}
 
+// screenSettledMsg reports that a queued alt-screen switch was applied.
+type screenSettledMsg struct{}
+
 // spinnerStopMsg stops the spinner after output is rendered.
 type spinnerStopMsg struct{}
 
@@ -110,10 +106,53 @@ type subagentEventMsg struct {
 	event tools.SubagentEvent
 }
 
+// Carries an asynchronous model catalog result into the update loop.
+type modelCatalogMsg struct {
+	generation uint64
+	platform   string
+	models     []llm.ModelSummary
+	err        error
+}
+
+// Carries a debounced catalog request into the update loop.
+type modelCatalogFetchMsg struct {
+	generation uint64
+	platform   string
+}
+
+// Carries asynchronously fetched model capability information.
+type modelInfoMsg struct {
+	platform string
+	model    string
+	info     llm.ModelInfo
+	err      error
+}
+
+// modelSelectorPane identifies the active selector pane.
+type modelSelectorPane int
+
+const (
+	selectorPlatform modelSelectorPane = iota
+	selectorModel
+	selectorReasoning
+)
+
 // outputEntry is a single line in the scrollable output pane.
 type outputEntry struct {
 	kind string // "user", "agent", "tool", "error", "image", "memory"
 	text string
+	// printed marks an entry already written to the terminal's native
+	// scrollback. Such entries are no longer part of the live frame in
+	// inline mode; the scrollback is their permanent home.
+	printed bool
+}
+
+// renderedEntry caches the styled form of one output entry for a given
+// viewport width and selection state.
+type renderedEntry struct {
+	text  string
+	width int
+	sel   bool
 }
 
 // pendingImage is an image attached to the next user message.
@@ -128,11 +167,25 @@ type pendingImage struct {
 // OpenAI's per-image upload limit.
 const maxImageBytes = 20 << 20
 
-// maxListedModels caps how many models bare /model appends to the
-// output: syncViewport re-wraps every entry on each render, so an
-// unbounded catalog would slow every keystroke. Longer lists end
-// with an explicit "… and N more" line.
-const maxListedModels = 50
+// overlay identifies an overlay in the shared priority table.
+type overlay int
+
+const (
+	ovHalt overlay = iota
+	ovHelp
+	ovPermission
+	ovSecret
+	ovPalette
+	ovModelSelector
+	ovSearch
+	ovCompletion
+)
+
+// Highest priority first; keys, rendering, and height use this order.
+var overlayOrder = []overlay{
+	ovHalt, ovHelp, ovPermission, ovSecret, ovPalette,
+	ovModelSelector, ovSearch, ovCompletion,
+}
 
 // Model is the top-level Bubbletea model.
 type Model struct {
@@ -141,13 +194,35 @@ type Model struct {
 
 	// Output
 	output   []outputEntry
-	viewport tuivp.Model
+	rendered []renderedEntry
+	viewport ViewportModel
+
+	// Last content pushed to the viewport; guards redundant SetContent.
+	vpContent string
+
+	// Forces one SetContent even when the new content is unchanged.
+	vpDirty bool
+
+	// Number of entries re-rendered by the last syncViewport pass.
+	// Exposed for tests only.
+	rendersThisFrame int
+
+	// Rendered line count of the last syncViewport pass, used to decide
+	// which entries have scrolled out of the viewport.
+	vpLines int
+
+	// Command queued by a slash command that switches screens.
+	screenCmd tea.Cmd
+
+	// Set while an alt-screen exit is pending; committing before the
+	// exit lands would drop the queued lines.
+	holdCommit bool
 
 	// Streaming
 	streamBuf StreamBuffer
 
 	// Spinner
-	spinner    spinner.Model
+	spinner    SpinnerModel
 	startTime  time.Time
 	tokensDown int
 
@@ -170,7 +245,7 @@ type Model struct {
 	scopeInfo     ScopeInfo
 
 	// Theme
-	theme styles.Theme
+	theme Theme
 
 	// Context cancel
 	cancel context.CancelFunc
@@ -179,22 +254,25 @@ type Model struct {
 	executions *execution.Manager
 
 	// Slash-command completion
-	complEngine    *tuicompl.Engine
-	complMatches   []tuicompl.Command
+	complEngine    *CompletionEngine
+	complMatches   []CompletionCommand
 	complIdx       int
 	showCompletion bool
 
 	// Permission prompt
 	permission *PermissionPrompt
 
+	// Out-of-band credential prompt
+	secretPrompt     *SecretPrompt
+	secretInput      textinput.Model
+	secretReqChan    chan SecretPrompt
+	secretExpireChan chan string
+
 	// Current tool being executed
 	currentTool       string
 	currentToolStatus string
 
 	// Output selection
-	selectionMode  bool
-	selectionStart int
-	selectionEnd   int
 	copyNotify     string
 	copyNotifyTime time.Time
 
@@ -222,15 +300,14 @@ type Model struct {
 	haltPrompt         bool
 
 	// Navigation components
-	modeSwitcher      *navigation.ModeSwitcher
-	referenceEngine   *navigation.ReferenceEngine
-	shellCmdHandler   *navigation.ShellCmdHandler
-	scrollAccel       *navigation.ScrollAcceleration
-	commandPalette    *palette.CommandPalette
-	inputHistory      *history.History
-	reverseSearch     *history.ReverseISearch
-	tabBar            *sessiontab.TabBar
-	showReverseSearch bool
+	modeSwitcher    *ModeSwitcher
+	referenceEngine *ReferenceEngine
+	shellCmdHandler *ShellCmdHandler
+	scrollAccel     *ScrollAcceleration
+	commandPalette  *CommandPalette
+	inputHistory    *history.History
+	reverseSearch   *history.ReverseISearch
+	tabBar          *TabBar
 
 	// Logging
 	logEntries           []LogEntry
@@ -259,6 +336,23 @@ type Model struct {
 
 	// Runtime config overrides.
 	configOverrider *agent.ConfigOverrider
+
+	// Runtime platform/model selector.
+	selectorVisible          bool
+	selectorPane             modelSelectorPane
+	selectorPlatform         string
+	selectorPlatformChanged  bool
+	selectorModel            string
+	selectorReasoning        string
+	selectorReasoningChanged bool
+	selectorModels           []llm.ModelSummary
+	selectorPlatformFilter   string
+	selectorModelFilter      string
+	selectorReasoningFilter  string
+	selectorLoading          bool
+	selectorCancel           context.CancelFunc
+	selectorError            string
+	selectorGeneration       uint64
 
 	// Child subagent sessions keyed by session ID.
 	childSessions map[string]*session.Session
@@ -368,8 +462,8 @@ type Config struct {
 
 // Creates a Bubbletea model ready to run.
 func NewModel(cfg Config) Model {
-	theme := styles.GetTheme(cfg.ThemeName)
-	vp := tuivp.New(80, 20)
+	theme := GetTheme(cfg.ThemeName)
+	vp := NewViewport(80, 20)
 
 	ta := textarea.New()
 	ta.Placeholder = ""
@@ -395,7 +489,7 @@ func NewModel(cfg Config) Model {
 		histSize = 100
 	}
 
-	ms := navigation.NewModeSwitcher()
+	ms := NewModeSwitcher()
 	mode := cfg.Mode
 
 	if mode == "" {
@@ -405,41 +499,53 @@ func NewModel(cfg Config) Model {
 	ms.SetCurrent(mode)
 
 	h := history.New(histSize)
-	cp := palette.New()
-	cp.AddItem(palette.CommandItem{
+	cp := NewCommandPalette()
+	cp.AddItem(CommandItem{
 		Name: "quit", Slash: "/quit", Description: "Exit shmorby",
 	})
-	cp.AddItem(palette.CommandItem{
+	cp.AddItem(CommandItem{
 		Name: "reset", Slash: "/reset", Description: "Clear session history",
 	})
-	cp.AddItem(palette.CommandItem{
-		Name: "model", Slash: "/model", Description: "Show current model",
+	cp.AddItem(CommandItem{
+		Name: "model", Slash: "/model",
+		Description: "Choose platform and model",
 	})
-	cp.AddItem(palette.CommandItem{
+	cp.AddItem(CommandItem{
+		Name: "platform", Slash: "/platform",
+		Description: "Choose a provider or model route",
+	})
+	cp.AddItem(CommandItem{
 		Name: "agent", Slash: "/agent", Description: "Switch agent mode",
 	})
-	cp.AddItem(palette.CommandItem{
+	cp.AddItem(CommandItem{
 		Name: "scope", Slash: "/scope", Description: "Show scope files",
 	})
-	cp.AddItem(palette.CommandItem{
+	cp.AddItem(CommandItem{
 		Name: "memory", Slash: "/memory", Description: "Memory management",
 	})
-	cp.AddItem(palette.CommandItem{
+	cp.AddItem(CommandItem{
 		Name: "context", Slash: "/context", Description: "Context stats",
 	})
-	cp.AddItem(palette.CommandItem{
+	cp.AddItem(CommandItem{
 		Name: "executions", Slash: "/executions",
 		Description: "List durable executions",
 	})
-	cp.AddItem(palette.CommandItem{
+	cp.AddItem(CommandItem{
 		Name: "cancel", Slash: "/cancel",
 		Description: "Cancel an execution by id",
 	})
-	cp.AddItem(palette.CommandItem{
+	cp.AddItem(CommandItem{
 		Name: "help", Slash: "/help", Description: "Show help",
 	})
-	cp.AddItem(palette.CommandItem{
-		Name: "set", Slash: "/set", Description: "Override config parameter",
+	cp.AddItem(CommandItem{
+		Name: "config", Slash: "/config",
+		Description: "Show the config write target",
+	})
+	cp.AddItem(CommandItem{
+		Name: "set", Slash: "/set", Description: "Set and persist config",
+	})
+	cp.AddItem(CommandItem{
+		Name: "unset", Slash: "/unset", Description: "Remove config value",
 	})
 
 	// Parse default log level.
@@ -470,6 +576,10 @@ func NewModel(cfg Config) Model {
 	if logThreshold <= 0 {
 		logThreshold = 5
 	}
+	completion := NewCompletionEngine()
+	if cfg.ConfigOverrider != nil {
+		completion.SetConfigValues(cfg.ConfigOverrider.Config())
+	}
 
 	return Model{
 		backend:         cfg.Backend,
@@ -485,7 +595,7 @@ func NewModel(cfg Config) Model {
 		override:        cfg.Override,
 		fullscreen:      cfg.Fullscreen,
 		scopeInfo:       cfg.ScopeInfo,
-		complEngine:     tuicompl.New(),
+		complEngine:     completion,
 		glamourEnabled:  cfg.GlamourEnabled,
 		scrollLines:     scrollLines,
 		memoryStore:     cfg.MemoryStore,
@@ -493,15 +603,15 @@ func NewModel(cfg Config) Model {
 		compressor:      cfg.Compressor,
 		modelInfo:       cfg.ModelInfo,
 		modeSwitcher:    ms,
-		referenceEngine: navigation.NewReferenceEngine(),
-		shellCmdHandler: navigation.NewShellCmdHandler(
+		referenceEngine: NewReferenceEngine(),
+		shellCmdHandler: NewShellCmdHandler(
 			exec.OSExecutor{}, cfg.Shell, mode, cfg.PermLevel,
 		),
-		scrollAccel:          navigation.NewScrollAcceleration(),
+		scrollAccel:          NewScrollAcceleration(),
 		commandPalette:       cp,
 		inputHistory:         h,
 		reverseSearch:        history.NewReverseISearch(h),
-		tabBar:               sessiontab.New("default", "default"),
+		tabBar:               NewTabBar("default", "default"),
 		logChan:              logChan,
 		logLevel:             logLevel,
 		logExpanded:          !cfg.LogCollapse,
@@ -515,6 +625,9 @@ func NewModel(cfg Config) Model {
 		executions:           cfg.Executions,
 		permissionReqChan:    make(chan PermissionPrompt),
 		permissionExpireChan: make(chan string, 1),
+		secretInput:          newSecretInput(),
+		secretReqChan:        make(chan SecretPrompt),
+		secretExpireChan:     make(chan string, 1),
 		approvals:            cfg.Approvals,
 		toolRules:            cfg.ToolRules,
 		showHelp:             NewHelpModel(),
@@ -556,6 +669,8 @@ func (m Model) Init() tea.Cmd {
 	}
 	cmds = append(cmds, m.listenPermissionReqs())
 	cmds = append(cmds, m.listenPermissionExpirations())
+	cmds = append(cmds, m.listenSecretReqs())
+	cmds = append(cmds, m.listenSecretExpirations())
 	return tea.Batch(cmds...)
 }
 
@@ -582,8 +697,11 @@ func (m Model) listenBackendEvents() tea.Cmd {
 	}
 }
 
+// Dispatches a message without the scrollback commit step. Handlers that
+// forward synthetic messages use it so a commit only runs once, in the
+// outer Update pass.
 func updateModel(model Model, msg tea.Msg) (Model, tea.Cmd) {
-	updated, cmd := model.Update(msg)
+	updated, cmd := model.update(msg)
 	if next, ok := updated.(Model); ok {
 		return next, cmd
 	}
@@ -626,8 +744,20 @@ func (m Model) listenPermissionExpirations() tea.Cmd {
 	}
 }
 
-// Handles incoming messages and key events.
+// Handles incoming messages and key events, then commits finished
+// entries to the terminal's scrollback.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	updated, cmd := m.update(msg)
+	next, ok := updated.(Model)
+	if !ok {
+		return updated, cmd
+	}
+
+	return next, tea.Batch(cmd, next.commitFinished())
+}
+
+// Dispatches a single message to the matching handler.
+func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		wasNew := m.viewport.NewContent()
@@ -648,18 +778,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleKey(msg)
 
 	case tea.MouseMsg:
+		selectionWasActive := m.viewport.SelectionMode()
 		m.viewport.MouseMsg(msg)
-		// Sync selection mode from viewport (click enters selection mode).
-		if m.viewport.SelectionMode() && !m.selectionMode {
-			m.selectionMode = true
+		if m.viewport.SelectionMode() && !selectionWasActive {
 			m.textarea.Blur()
 		}
-		// Sync drag selection continuously for highlighting.
-		if m.selectionMode {
-			start, end, active := m.viewport.DragSelection()
+		if m.viewport.SelectionMode() {
+			_, _, active := m.viewport.DragSelection()
 			if active || m.viewport.IsDragging() {
-				m.selectionStart = start
-				m.selectionEnd = end
 				m.syncViewport()
 			}
 		}
@@ -667,6 +793,80 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case submitMsg:
 		return m.handleSubmit(msg.text)
+
+	case modelCatalogFetchMsg:
+		if !m.selectorVisible ||
+			msg.generation != m.selectorGeneration ||
+			msg.platform != m.selectorPlatform {
+			return m, nil
+		}
+		return m, m.fetchSelectorModels()
+
+	case modelCatalogMsg:
+		if !m.selectorVisible ||
+			msg.generation != m.selectorGeneration ||
+			msg.platform != m.selectorPlatform {
+			return m, nil
+		}
+		m.selectorLoading = false
+		m.selectorCancel = nil
+		m.selectorError = ""
+		if msg.err != nil {
+			m.selectorPlatformChanged = false
+			m.selectorModels = nil
+			m.selectorError = fmt.Sprintf(
+				"models unavailable: %v; keeping current model; "+
+					"ctrl+r to retry",
+				msg.err,
+			)
+			return m, nil
+		}
+		m.selectorModels = msg.models
+		if m.selectorPlatformChanged && len(msg.models) > 0 {
+			found := false
+			for _, model := range msg.models {
+				if model.ID == m.selectorModel {
+					found = true
+					break
+				}
+			}
+			if !found {
+				m.selectorModel = msg.models[0].ID
+				m.selectorReasoningChanged = false
+				m.refreshSelectorReasoning(true)
+			}
+		}
+		m.selectorPlatformChanged = false
+		if m.selectorModel == "" {
+			models := m.filteredSelectorModels()
+			if len(models) > 0 {
+				m.selectorModel = models[0].ID
+				m.refreshSelectorReasoning(true)
+			}
+		}
+		return m, nil
+
+	case modelInfoMsg:
+		if m.provider == nil || m.provider.Name() != msg.platform ||
+			m.model != msg.model {
+			return m, nil
+		}
+		if msg.err != nil &&
+			!errors.Is(msg.err, llm.ErrModelInfoFallback) &&
+			msg.info.ToolCalling == "" {
+			slog.Debug("fetch model info failed", "err", msg.err)
+			return m, nil
+		}
+		m.modelInfo = msg.info
+		if !msg.info.SupportsTools && msg.info.ToolCalling != "" {
+			m.output = append(m.output, outputEntry{
+				kind: "agent",
+				text: "Warning: tool calling is unavailable; " +
+					msg.info.ToolCalling,
+			})
+			m.syncViewport()
+		}
+		return m, nil
 
 	case agentReplyMsg:
 		m.running = false
@@ -678,7 +878,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.textarea.Reset()
 		text := msg.text
 		if m.glamourEnabled {
-			text = tuirender.RenderMarkdown(text, m.width-2)
+			text = RenderMarkdown(text, m.width-2)
 		}
 		m.output = append(m.output, outputEntry{
 			kind: "agent",
@@ -712,6 +912,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case spinnerStopMsg:
 		m.spinner.Stop()
+		return m, nil
+
+	case screenSettledMsg:
+		// The alt screen is gone; queued scrollback lines can land.
+		m.holdCommit = false
 		return m, nil
 
 	case agentModeChangedMsg:
@@ -770,6 +975,31 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.listenPermissionExpirations()
 
+	case secretReqMsg:
+		if m.secretPrompt != nil {
+			m.respondSecret(&msg.prompt, secret.Response{
+				Err: secret.ErrUnavailable,
+			})
+
+			return m, m.listenSecretReqs()
+		}
+		m.secretPrompt = &msg.prompt
+		m.secretInput.Reset()
+		m.secretInput.Focus()
+		m.textarea.Blur()
+
+		return m, m.listenSecretReqs()
+
+	case secretExpiredMsg:
+		if m.secretPrompt != nil &&
+			m.secretPrompt.ID == msg.id {
+			m.secretInput.Reset()
+			m.secretPrompt = nil
+			m.textarea.Focus()
+		}
+
+		return m, m.listenSecretExpirations()
+
 	case subagentEventMsg:
 		ev := msg.event
 		switch ev.Status {
@@ -777,7 +1007,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if sess, ok := ev.Session.(*session.Session); ok && sess != nil {
 				m.childSessions[ev.SessionID] = sess
 			}
-			m.tabBar.AddTab(sessiontab.Tab{
+			m.tabBar.AddTab(Tab{
 				ID: ev.SessionID, Label: ev.Label,
 				Active: false, Spinning: true,
 				IsSubagent: true, ParentID: ev.ParentID,
@@ -1021,104 +1251,266 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// Reports whether an overlay is active.
+func (m Model) overlayActive(o overlay) bool {
+	switch o {
+	case ovHalt:
+		return m.haltPrompt
+	case ovHelp:
+		return m.showHelp != nil && m.showHelp.Visible()
+	case ovPermission:
+		return m.permission != nil
+	case ovSecret:
+		return m.secretPrompt != nil
+	case ovPalette:
+		return m.commandPalette.Visible()
+	case ovModelSelector:
+		return m.selectorVisible
+	case ovSearch:
+		return m.reverseSearch.Visible()
+	case ovCompletion:
+		return m.showCompletion && len(m.complMatches) > 0
+	}
+
+	return false
+}
+
+// Returns the first active overlay that owns keyboard input.
+func (m Model) keyOverlay() (overlay, bool) {
+	for _, o := range overlayOrder {
+		// Completion remains in the normal key switch for Tab and Enter.
+		if o == ovCompletion {
+			continue
+		}
+		if m.overlayActive(o) {
+			return o, true
+		}
+	}
+
+	return 0, false
+}
+
+// Routes keys to the active overlay.
+func (m Model) handleOverlayKey(
+	o overlay, msg tea.KeyMsg,
+) (tea.Model, tea.Cmd) {
+	switch o {
+	case ovHalt:
+		return m.handleHaltKey(msg)
+	case ovHelp:
+		return m.handleHelpKey(msg)
+	case ovPermission:
+		return m.handlePermissionKey(msg)
+	case ovSecret:
+		return m.handleSecretKey(msg)
+	case ovPalette:
+		return m.handlePaletteKey(msg)
+	case ovModelSelector:
+		return m.handleModelSelectorKey(msg)
+	case ovSearch:
+		return m.handleReverseSearchKey(msg)
+	case ovCompletion:
+		return m.handleCompletionKey()
+	}
+
+	return m, nil
+}
+
+// Handles keys for the halt confirmation prompt.
+func (m Model) handleHaltKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "y":
+		m.haltPrompt = false
+		if m.cancel != nil {
+			m.cancel()
+		}
+		m.running = false
+		m.spinner.Stop()
+		m.currentTool = ""
+		m.currentToolStatus = ""
+		m.output = append(m.output, outputEntry{
+			kind: "agent",
+			text: "All operations halted.",
+		})
+		m.syncViewport()
+		if m.executions != nil {
+			mgr := m.executions
+			return m, func() tea.Msg {
+				return executionCancelMsg{errs: mgr.CancelAll()}
+			}
+		}
+
+		return m, nil
+	case "n", "esc":
+		m.haltPrompt = false
+	}
+
+	return m, nil
+}
+
+// Handles keys for the full-screen help overlay.
+func (m Model) handleHelpKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	m.showHelp.SetContentHeight(m.helpContentHeight())
+	switch msg.Type {
+	case tea.KeyPgUp:
+		m.showHelp.PageUp(m.height)
+	case tea.KeyPgDown:
+		m.showHelp.PageDown(m.height)
+	case tea.KeyUp:
+		m.showHelp.ScrollUp()
+	case tea.KeyDown:
+		m.showHelp.ScrollDown(m.height)
+	case tea.KeyHome:
+		m.showHelp.ScrollToTop()
+	case tea.KeyEnd:
+		m.showHelp.ScrollToBottom(m.height)
+	default:
+		m.showHelp.Hide()
+	}
+
+	return m, nil
+}
+
+// Handles keys for the permission prompt.
+func (m Model) handlePermissionKey(
+	msg tea.KeyMsg,
+) (tea.Model, tea.Cmd) {
+	var choice PermissionChoice
+	switch msg.String() {
+	case "y":
+		choice = PermissionAllow
+	case "n", "esc":
+		choice = PermissionDeny
+	case "a":
+		choice = PermissionAllowAll
+	default:
+		return m, nil
+	}
+
+	return m, func() tea.Msg {
+		return permissionResultMsg{choice: choice}
+	}
+}
+
+// Handles Escape by dismissing one overlay before lower-priority state.
+func (m Model) handleEsc(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	for _, o := range overlayOrder {
+		if m.overlayActive(o) {
+			return m.handleOverlayKey(o, msg)
+		}
+	}
+	if m.viewport.SelectionMode() {
+		return m.handleSelectionKey(msg)
+	}
+	if len(m.pendingImages) > 0 && m.textarea.Value() == "" {
+		m.pendingImages = nil
+		return m, nil
+	}
+	if m.running {
+		m.haltPrompt = true
+		return m, nil
+	}
+
+	var cmd tea.Cmd
+	m.textarea, cmd = m.textarea.Update(msg)
+	return m, cmd
+}
+
+// Dismisses command completion when it owns Escape.
+func (m Model) handleCompletionKey() (tea.Model, tea.Cmd) {
+	m.showCompletion = false
+	m.complMatches = nil
+	return m, nil
+}
+
+// Handles navigation while output selection is active.
+func (m Model) handleSelectionKey(
+	msg tea.KeyMsg,
+) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "g":
+		m.viewport.GotoTop()
+		return m, nil
+	case "G":
+		m.viewport.GotoBottom()
+		return m, nil
+	case "j", "down":
+		m.viewport.ScrollDown(1)
+		return m, nil
+	case "k", "up":
+		m.viewport.ScrollUp(1)
+		return m, nil
+	case "d", "ctrl+d":
+		m.viewport.ScrollHalfPageDown()
+		return m, nil
+	case "u", "ctrl+u":
+		m.viewport.ScrollHalfPageUp()
+		return m, nil
+	}
+
+	switch msg.Type {
+	case tea.KeyEsc, tea.KeyEnter:
+		m.viewport.SetSelectionMode(false)
+		m.textarea.Focus()
+		return m, nil
+	case tea.KeyHome:
+		m.viewport.GotoTop()
+	case tea.KeyEnd:
+		m.viewport.GotoBottom()
+	case tea.KeyPgUp:
+		m.viewport.ScrollHalfPageUp()
+	case tea.KeyPgDown:
+		m.viewport.ScrollHalfPageDown()
+	default:
+		return m, nil
+	}
+
+	return m, nil
+}
+
 // Processes keyboard input.
 func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	// Halt-all prompt active: only y/n/esc.
-	if m.haltPrompt {
-		switch msg.String() {
-		case "y":
-			m.haltPrompt = false
-			if m.cancel != nil {
-				m.cancel()
-			}
-			m.running = false
-			m.spinner.Stop()
-			m.currentTool = ""
-			m.currentToolStatus = ""
-			m.output = append(m.output, outputEntry{
-				kind: "agent",
-				text: "All operations halted.",
-			})
-			m.syncViewport()
-			if m.executions != nil {
-				mgr := m.executions
-
-				return m, func() tea.Msg {
-					return executionCancelMsg{errs: mgr.CancelAll()}
-				}
-			}
-
-			return m, nil
-		case "n", "esc":
-			m.haltPrompt = false
-			return m, nil
-		}
-		return m, nil
-	}
-
-	// Help overlay active: scroll or close.
-	if m.showHelp != nil && m.showHelp.Visible() {
-		// Keep the scroll clamp in sync with the real content size.
-		m.showHelp.SetContentHeight(m.helpContentHeight())
-		switch msg.Type {
-		case tea.KeyPgUp:
-			m.showHelp.PageUp(m.height)
-			return m, nil
-		case tea.KeyPgDown:
-			m.showHelp.PageDown(m.height)
-			return m, nil
-		case tea.KeyUp:
-			m.showHelp.ScrollUp()
-			return m, nil
-		case tea.KeyDown:
-			m.showHelp.ScrollDown(m.height)
-			return m, nil
-		case tea.KeyHome:
-			m.showHelp.ScrollToTop()
-			return m, nil
-		case tea.KeyEnd:
-			m.showHelp.ScrollToBottom(m.height)
-			return m, nil
-		case tea.KeyEsc, tea.KeyEnter:
-			m.showHelp.Hide()
-			return m, nil
-		default:
-			m.showHelp.Hide()
-			return m, nil
+	o, hasOverlay := m.keyOverlay()
+	if hasOverlay {
+		switch o {
+		case ovHalt, ovHelp, ovPermission, ovModelSelector:
+			return m.handleOverlayKey(o, msg)
 		}
 	}
-
-	// Permission prompt active: only y/n/a/esc.
-	if m.permission != nil {
-		switch msg.String() {
-		case "y":
-			return m, func() tea.Msg {
-				return permissionResultMsg{choice: PermissionAllow}
-			}
-		case "n":
-			return m, func() tea.Msg {
-				return permissionResultMsg{choice: PermissionDeny}
-			}
-		case "a":
-			return m, func() tea.Msg {
-				return permissionResultMsg{choice: PermissionAllowAll}
-			}
-		case "esc":
-			return m, func() tea.Msg {
-				return permissionResultMsg{choice: PermissionDeny}
-			}
-		}
-		return m, nil
+	if updated, cmd, handled := m.handleClipboardKey(msg); handled {
+		return updated, cmd
+	}
+	if hasOverlay {
+		return m.handleOverlayKey(o, msg)
+	}
+	if msg.Type == tea.KeyEsc {
+		return m.handleEsc(msg)
 	}
 
-	// Clipboard keybindings.
-	s := msg.String()
-	switch s {
+	return m.handleMainKey(msg)
+}
+
+// Processes keys not owned by an active overlay.
+func (m Model) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.viewport.SelectionMode() {
+		return m.handleSelectionKey(msg)
+	}
+
+	return m.handleNormalKey(msg)
+}
+
+// Handles clipboard and direct-scroll keybindings.
+func (m Model) handleClipboardKey(
+	msg tea.KeyMsg,
+) (tea.Model, tea.Cmd, bool) {
+	switch msg.String() {
 	case "ctrl+c":
 		var copied bool
-		if m.selectionMode && m.selectionStart != m.selectionEnd {
+		if m.viewport.SelectionMode() &&
+			m.viewport.SelectionStart() != m.viewport.SelectionEnd() {
 			lines := outputTexts(m.output)
-			start, end := m.selectionStart, m.selectionEnd
+			start, end := m.viewport.SelectionStart(),
+				m.viewport.SelectionEnd()
 			if start > end {
 				start, end = end, start
 			}
@@ -1127,14 +1519,14 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					end = len(lines)
 				}
 				raw := strings.Join(lines[start:end], "\n")
-				tuicl.Copy(StripANSI(raw))
+				Copy(StripANSI(raw))
 				copied = true
 			}
 		} else if len(m.output) > 0 {
-			// Copy last agent reply when no selection active.
+			// Copy the last agent reply when no selection is active.
 			for i := len(m.output) - 1; i >= 0; i-- {
 				if m.output[i].kind == "agent" {
-					tuicl.Copy(StripANSI(m.output[i].text))
+					Copy(StripANSI(m.output[i].text))
 					copied = true
 					break
 				}
@@ -1144,106 +1536,37 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.copyNotify = "✓ copied to clipboard"
 			m.copyNotifyTime = time.Now()
 		}
-		return m, nil
+		return m, nil, true
 	case "ctrl+v":
-		// Image paste first; falls back to text paste so one
-		// keybind serves both flows.
-		if data, ok := tuicl.PasteImage(); ok {
+		// Paste an image first, then fall back to text.
+		if data, ok := PasteImage(); ok {
 			m.attachImage(data)
-			return m, nil
+			return m, nil, true
 		}
-		pasteText := tuicl.Paste()
+		pasteText := Paste()
 		if pasteText != "" {
 			val := m.textarea.Value()
 			pos := len(val)
 			m.textarea.SetValue(val + pasteText)
 			m.textarea.SetCursor(pos + len(pasteText))
 		}
-		return m, nil
+		return m, nil, true
 	case "ctrl+shift+pgdown":
 		m.viewport.GotoBottom()
-		return m, nil
+		return m, nil, true
 	case "ctrl+shift+pgup":
 		m.viewport.GotoTop()
-		return m, nil
+		return m, nil, true
 	}
 
-	// Selection mode active: navigation and exit.
-	if m.selectionMode {
-		switch msg.String() {
-		case "g":
-			m.viewport.GotoTop()
+	return m, nil, false
+}
 
-			return m, nil
-
-		case "G":
-			m.viewport.GotoBottom()
-
-			return m, nil
-
-		case "j", "down":
-			m.viewport.ScrollDown(1)
-
-			return m, nil
-
-		case "k", "up":
-			m.viewport.ScrollUp(1)
-
-			return m, nil
-
-		case "d", "ctrl+d":
-			m.viewport.ScrollHalfPageDown()
-
-			return m, nil
-
-		case "u", "ctrl+u":
-			m.viewport.ScrollHalfPageUp()
-
-			return m, nil
-		}
-
-		switch msg.Type {
-		case tea.KeyEsc, tea.KeyEnter:
-			m.selectionMode = false
-			m.viewport.SetSelectionMode(false)
-			m.textarea.Focus()
-			m.selectionStart = 0
-			m.selectionEnd = 0
-
-			return m, nil
-
-		case tea.KeyHome:
-			m.viewport.GotoTop()
-
-			return m, nil
-
-		case tea.KeyEnd:
-			m.viewport.GotoBottom()
-
-			return m, nil
-
-		case tea.KeyPgUp:
-			m.viewport.ScrollHalfPageUp()
-
-			return m, nil
-
-		case tea.KeyPgDown:
-			m.viewport.ScrollHalfPageDown()
-
-			return m, nil
-		}
-
-		return m, nil
-	}
-
-	// Command palette active: route keys to palette filter.
-	if m.commandPalette.Visible() {
-		return m.handlePaletteKey(msg)
-	}
-
-	// Reverse search active: route keys to search filter.
-	if m.reverseSearch.Visible() {
-		return m.handleReverseSearchKey(msg)
+// Processes normal input and application shortcuts.
+func (m Model) handleNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.String() == "ctrl+o" {
+		cmd := m.openModelSelector(selectorModel)
+		return m, cmd
 	}
 
 	switch msg.Type {
@@ -1257,7 +1580,13 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 
 	case tea.KeyEnter:
-		if m.running {
+		command := strings.TrimSpace(m.textarea.Value())
+		selectorCommand := command == "/model" || command == "/platform"
+		if selectorCommand {
+			m.showCompletion = false
+			m.complMatches = nil
+		}
+		if m.running && !selectorCommand {
 			return m, nil
 		}
 		if m.showCompletion && len(m.complMatches) > 0 {
@@ -1314,7 +1643,8 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.parentTab()
 			return m, nil
 		}
-		if (m.textarea.Value() != "" && m.inputHistory.AtNewest()) || m.inputHistory.Size() == 0 {
+		if (m.textarea.Value() != "" && m.inputHistory.AtNewest()) ||
+			m.inputHistory.Size() == 0 {
 			var cmd tea.Cmd
 			m.textarea, cmd = m.textarea.Update(msg)
 			return m, cmd
@@ -1397,35 +1727,6 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.textarea, cmd = m.textarea.Update(msg)
 		return m, cmd
 
-	case tea.KeyEsc:
-		if m.showCompletion {
-			m.showCompletion = false
-			m.complMatches = nil
-			return m, nil
-		}
-		if m.commandPalette.Visible() {
-			m.commandPalette.Dismiss()
-			return m, nil
-		}
-		if m.reverseSearch.Visible() {
-			m.reverseSearch.Dismiss()
-			m.showReverseSearch = false
-			return m, nil
-		}
-		// Pending attachment clear: only when nothing else wants esc
-		// and the input is untouched.
-		if len(m.pendingImages) > 0 && m.textarea.Value() == "" {
-			m.pendingImages = nil
-			return m, nil
-		}
-		if m.running && !m.haltPrompt {
-			m.haltPrompt = true
-			return m, nil
-		}
-		var cmd tea.Cmd
-		m.textarea, cmd = m.textarea.Update(msg)
-		return m, cmd
-
 	case tea.KeyCtrlP:
 		// Command palette toggle.
 		m.commandPalette.Toggle()
@@ -1453,7 +1754,6 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case tea.KeyCtrlR:
 		// Reverse-i-search toggle.
 		m.reverseSearch.Toggle()
-		m.showReverseSearch = m.reverseSearch.Visible()
 		return m, nil
 
 	case tea.KeyCtrlS:
@@ -1506,6 +1806,27 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 }
 
+// Publishes a successful platform change and refreshes model metadata.
+func (m *Model) finishPlatformSwitch(message string) tea.Cmd {
+	if newProv := m.configOverrider.Provider(); newProv != nil {
+		m.provider = newProv
+	}
+	m.refreshConfigCompletions()
+	m.modelInfo = llm.ModelInfo{}
+	llm.InvalidateModelInfo(m.model)
+	m.output = append(m.output, outputEntry{
+		kind: "agent", text: message,
+	})
+	m.syncViewport()
+	return m.fetchModelInfo()
+}
+
+func (m *Model) refreshConfigCompletions() {
+	if m.configOverrider != nil {
+		m.complEngine.SetConfigValues(m.configOverrider.Config())
+	}
+}
+
 // Checks the current input and updates completion state.
 func (m *Model) updateCompletion() {
 	val := m.textarea.Value()
@@ -1526,7 +1847,7 @@ func (m *Model) updateCompletion() {
 			if len(items) > 0 {
 				m.complMatches = nil
 				for _, item := range items {
-					m.complMatches = append(m.complMatches, tuicompl.Command{
+					m.complMatches = append(m.complMatches, CompletionCommand{
 						Name:        item.Label,
 						Description: item.Kind,
 					})
@@ -1555,7 +1876,7 @@ func (m Model) handleSubmit(text string) (tea.Model, tea.Cmd) {
 				text: err.Error(),
 			})
 		} else {
-			result := navigation.FormatOutput(out)
+			result := FormatOutput(out)
 			if result != "" {
 				m.output = append(m.output, outputEntry{
 					kind: "agent",
@@ -1583,7 +1904,10 @@ func (m Model) handleSubmit(text string) (tea.Model, tea.Cmd) {
 			return outputMsg{text: fmt.Sprintf("Error: %v", err)}
 		}
 	} else if cmd {
-		return m, nil
+		screenCmd := m.screenCmd
+		m.screenCmd = nil
+
+		return m, screenCmd
 	}
 
 	// Clear completed subagent tabs from previous turn before
@@ -1627,7 +1951,7 @@ func (m Model) handleSubmit(text string) (tea.Model, tea.Cmd) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
-	if id, err := xuuid.New(); err == nil {
+	if id, err := util.NewUUID(); err == nil {
 		ctx = agent.WithInputID(ctx, id)
 		m.activeInputID = id
 	} else {
@@ -1847,6 +2171,7 @@ func (m *Model) handleCommand(line string) (bool, bool, error) {
 	case "/reset":
 		m.session.Reset()
 		m.output = m.output[:0]
+		m.invalidateRenderCache()
 		m.syncViewport()
 		return true, false, nil
 
@@ -1870,64 +2195,18 @@ func (m *Model) handleCommand(line string) (bool, bool, error) {
 				return true, false, nil
 			}
 			m.model = parts[1]
+			m.refreshConfigCompletions()
+			m.modelInfo = llm.ModelInfo{}
 			llm.InvalidateModelInfo(parts[1])
-			if m.provider != nil {
-				if fetcher, ok := m.provider.(llm.ModelInfoFetcher); ok {
-					info, fetchErr := llm.FetchModelInfo(
-						context.Background(),
-						fetcher, parts[1],
-						m.configOverrider.Config(),
-					)
-					if fetchErr == nil {
-						m.modelInfo = info
-					}
-				}
-			}
 			m.output = append(m.output, outputEntry{
 				kind: "agent",
 				text: msg,
 			})
 			m.syncViewport()
+			m.screenCmd = m.fetchModelInfo()
 			return true, false, nil
 		}
-		providerName := "none"
-		if m.provider != nil {
-			providerName = m.provider.Name()
-		}
-		m.output = append(m.output, outputEntry{
-			kind: "agent",
-			text: fmt.Sprintf("%s (%s)", providerName, m.model),
-		})
-		if lister, ok := m.provider.(llm.ModelLister); ok {
-			ctx, cancel := context.WithTimeout(
-				context.Background(), 5*time.Second,
-			)
-			models, err := lister.ListModels(ctx, m.model)
-			cancel()
-			if err != nil {
-				slog.Debug("list models failed", "err", err)
-			}
-			// Cap the list: syncViewport re-wraps every output
-			// entry on each render, so growth must stay bounded.
-			shown := models
-			if len(shown) > maxListedModels {
-				shown = shown[:maxListedModels]
-			}
-			for _, mod := range shown {
-				m.output = append(m.output, outputEntry{
-					kind: "agent",
-					text: "  " + mod.FormatSummary(),
-				})
-			}
-			if hidden := len(models) - len(shown); hidden > 0 {
-				extra := fmt.Sprintf("  … and %d more", hidden)
-				m.output = append(m.output, outputEntry{
-					kind: "agent",
-					text: extra,
-				})
-			}
-		}
-		m.syncViewport()
+		m.screenCmd = m.openModelSelector(selectorModel)
 		return true, false, nil
 
 	case "/platform":
@@ -1938,6 +2217,48 @@ func (m *Model) handleCommand(line string) (bool, bool, error) {
 					text: "Config override not available.",
 				})
 				m.syncViewport()
+				return true, false, nil
+			}
+			if parts[1] == llm.OpenCodeGoPlatform ||
+				parts[1] == "opencode_zen" {
+				cfg := m.configOverrider.Config()
+				model := m.model
+				if model == "" {
+					model = cfg.Model
+				}
+				if model == "" {
+					m.output = append(m.output, outputEntry{
+						kind: "error", text: "model is required",
+					})
+					m.syncViewport()
+					return true, false, nil
+				}
+				model = selectorModelForPlatform(parts[1], model)
+				msg, err := m.configOverrider.SetMany(
+					[]string{"provider", "model"},
+					[]string{"opencode_zen", model},
+					agent.SetOptions{},
+				)
+				if errors.Is(err, agent.ErrModelSelectionUnchanged) {
+					m.output = append(m.output, outputEntry{
+						kind: "agent",
+						text: fmt.Sprintf(
+							"platform %q already selected", parts[1],
+						),
+					})
+					m.syncViewport()
+					return true, false, nil
+				}
+				if err != nil {
+					m.output = append(m.output, outputEntry{
+						kind: "error",
+						text: fmt.Sprintf("error: %v", err),
+					})
+					m.syncViewport()
+					return true, false, nil
+				}
+				m.model = model
+				m.screenCmd = m.finishPlatformSwitch(msg)
 				return true, false, nil
 			}
 			msg, err := m.configOverrider.Set(
@@ -1951,38 +2272,10 @@ func (m *Model) handleCommand(line string) (bool, bool, error) {
 				m.syncViewport()
 				return true, false, nil
 			}
-			if newProv := m.configOverrider.Provider(); newProv != nil {
-				m.provider = newProv
-			}
-			llm.InvalidateModelInfo(m.model)
-			if m.provider != nil {
-				if fetcher, ok := m.provider.(llm.ModelInfoFetcher); ok {
-					info, fetchErr := llm.FetchModelInfo(
-						context.Background(),
-						fetcher, m.model,
-						m.configOverrider.Config(),
-					)
-					if fetchErr == nil {
-						m.modelInfo = info
-					}
-				}
-			}
-			m.output = append(m.output, outputEntry{
-				kind: "agent",
-				text: msg,
-			})
-			m.syncViewport()
+			m.screenCmd = m.finishPlatformSwitch(msg)
 			return true, false, nil
 		}
-		providerName := "none"
-		if m.provider != nil {
-			providerName = m.provider.Name()
-		}
-		m.output = append(m.output, outputEntry{
-			kind: "agent",
-			text: providerName,
-		})
-		m.syncViewport()
+		m.screenCmd = m.openModelSelector(selectorPlatform)
 		return true, false, nil
 
 	case "/apikey":
@@ -2063,7 +2356,7 @@ func (m *Model) handleCommand(line string) (bool, bool, error) {
 		return true, false, nil
 
 	case "/tui":
-		m.fullscreen = !m.fullscreen
+		m.applyFullscreen(!m.fullscreen)
 		m.output = append(m.output, outputEntry{
 			kind: "agent",
 			text: fmt.Sprintf("Fullscreen: %v", m.fullscreen),
@@ -2161,39 +2454,149 @@ func (m *Model) handleCommand(line string) (bool, bool, error) {
 		m.syncViewport()
 		return true, false, nil
 
-	case "/set":
-		if len(parts) < 3 {
+	case "/config":
+		if len(parts) > 1 &&
+			(parts[1] != "path" || len(parts) > 4) {
+			return true, false, fmt.Errorf("usage: /config path [--file <path>]")
+		}
+		file := ""
+		optionStart := 1
+		if len(parts) > 1 {
+			optionStart = 2
+		}
+		if len(parts) > optionStart {
+			if len(parts) != optionStart+2 ||
+				parts[optionStart] != "--file" {
+				return true, false, fmt.Errorf("invalid /config path options")
+			}
+			file = parts[optionStart+1]
+		}
+		if m.configOverrider == nil {
 			m.output = append(m.output, outputEntry{
-				kind: "agent",
-				text: "usage: /set <param> <value>\n" +
-					"Try /help for list of overrideable params.",
+				kind: "agent", text: "Config override not available.",
 			})
 			m.syncViewport()
-
 			return true, false, nil
 		}
-		param := parts[1]
-		value := strings.Join(parts[2:], " ")
+		path, err := m.configOverrider.ConfigPath(file)
+		if err != nil {
+			return true, false, err
+		}
+		m.output = append(m.output, outputEntry{
+			kind: "agent", text: path,
+		})
+		m.syncViewport()
+		return true, false, nil
+
+	case "/unset":
+		options := agent.SetOptions{}
+		arg := 1
+		for arg < len(parts) && strings.HasPrefix(parts[arg], "--") {
+			switch parts[arg] {
+			case "--session":
+				options.SessionOnly = true
+			case "--force":
+				options.Force = true
+			case "--file":
+				arg++
+				if arg >= len(parts) {
+					return true, false, fmt.Errorf("/unset --file requires a path")
+				}
+				options.File = parts[arg]
+			default:
+				return true, false, fmt.Errorf("unknown /unset option %q", parts[arg])
+			}
+			arg++
+		}
+		if len(parts)-arg != 1 {
+			m.output = append(m.output, outputEntry{
+				kind: "agent", text: "usage: /unset [options] <path>",
+			})
+			m.syncViewport()
+			return true, false, nil
+		}
+		if m.configOverrider == nil {
+			m.output = append(m.output, outputEntry{
+				kind: "agent", text: "Config override not available.",
+			})
+			m.syncViewport()
+			return true, false, nil
+		}
+		msg, err := m.configOverrider.UnsetWithOptions(parts[arg], options)
+		if err != nil {
+			m.output = append(m.output, outputEntry{
+				kind: "error", text: fmt.Sprintf("error: %v", err),
+			})
+		} else {
+			m.refreshConfigCompletions()
+			m.output = append(m.output, outputEntry{
+				kind: "agent", text: fmt.Sprintf("⚙ %s", msg),
+			})
+		}
+		m.syncViewport()
+		return true, false, nil
+
+	case "/set":
+		options := agent.SetOptions{}
+		arg := 1
+		for arg < len(parts) && strings.HasPrefix(parts[arg], "--") {
+			switch parts[arg] {
+			case "--session":
+				options.SessionOnly = true
+			case "--save":
+				options.SaveSecret = true
+			case "--yaml":
+				options.YAML = true
+			case "--string":
+				options.String = true
+			case "--force":
+				options.Force = true
+			case "--file":
+				arg++
+				if arg >= len(parts) {
+					return true, false, fmt.Errorf("/set --file requires a path")
+				}
+				options.File = parts[arg]
+			default:
+				return true, false, fmt.Errorf("unknown /set option %q", parts[arg])
+			}
+			arg++
+		}
+		if len(parts)-arg < 2 {
+			m.output = append(m.output, outputEntry{
+				kind: "agent",
+				text: "usage: /set [options] <path> <value>",
+			})
+			m.syncViewport()
+			return true, false, nil
+		}
+		param := parts[arg]
+		value := strings.Join(parts[arg+1:], " ")
 		if m.configOverrider == nil {
 			m.output = append(m.output, outputEntry{
 				kind: "agent",
 				text: "Config override not available.",
 			})
 			m.syncViewport()
-
 			return true, false, nil
 		}
-		msg, err := m.configOverrider.Set(param, value)
+		msg, err := m.configOverrider.SetWithOptions(param, value, options)
 		if err != nil {
 			m.output = append(m.output, outputEntry{
 				kind: "error",
 				text: fmt.Sprintf("error: %v", err),
 			})
 		} else {
+			m.refreshConfigCompletions()
 			m.output = append(m.output, outputEntry{
 				kind: "agent",
 				text: fmt.Sprintf("⚙ %s", msg),
 			})
+			if param == "tui.fullscreen" {
+				m.applyFullscreen(
+					m.configOverrider.Config().TUI.Fullscreen,
+				)
+			}
 		}
 		m.syncViewport()
 
@@ -2226,6 +2629,7 @@ func (m Model) runAgentTurn(
 			Model:             m.model,
 			Override:          m.override,
 			PermissionHandler: m.backendPermissionHandler(),
+			SecretHandler:     m.backendSecretHandler(),
 		})
 		if err != nil {
 			return errorMsg{err: err}
@@ -2365,7 +2769,7 @@ func (m Model) finalizeStream() (tea.Model, tea.Cmd) {
 	if remaining != "" {
 		text := remaining
 		if m.glamourEnabled {
-			text = tuirender.RenderMarkdown(remaining, m.width-2)
+			text = RenderMarkdown(remaining, m.width-2)
 		}
 		m.output = append(m.output, outputEntry{
 			kind: "agent",
@@ -2403,33 +2807,50 @@ func (m *Model) syncViewport() {
 	if vpWidth < 1 {
 		vpWidth = 1
 	}
+	if len(m.rendered) > len(m.output) {
+		m.rendered = m.rendered[:len(m.output)]
+	}
+	for len(m.rendered) < len(m.output) {
+		m.rendered = append(m.rendered, renderedEntry{})
+	}
+
 	var sb strings.Builder
+	sb.Grow(len(m.vpContent))
+	spans := make([]LineSpan, 0, len(m.output))
+	line := 0
+	m.rendersThisFrame = 0
+	// Entries moved to the scrollback already are no longer framed.
+	committing := m.commitsScrollback()
 	for i, entry := range m.output {
-		selected := m.selectionMode &&
-			i >= m.selectionStart && i < m.selectionEnd
-		// Strip incomplete ANSI sequences before styling.
-		text := StripPartialANSI(entry.text)
+		if committing && entry.printed {
+			continue
+		}
+		selected := m.viewport.SelectionMode() &&
+			i >= m.viewport.SelectionStart() &&
+			i < m.viewport.SelectionEnd()
+		cached := &m.rendered[i]
 		var rendered string
-		switch entry.kind {
-		case "user":
-			rendered = m.theme.UserInput.Width(vpWidth).Render("❯ " + text)
-		case "agent":
-			rendered = m.theme.AgentReply.Width(vpWidth).Render(text)
-		case "tool":
-			rendered = m.theme.ToolRunning.Width(vpWidth).Render("⟳ " + text)
-		case "error":
-			rendered = m.theme.Error.Width(vpWidth).Render("✗ " + text)
-		case "memory":
-			rendered = m.theme.StatusKey.Width(vpWidth).Render("  " + text)
-		case "image":
-			rendered = m.theme.StatusKey.Width(vpWidth).Render("  " + text)
+		if cached.width == vpWidth && cached.sel == selected {
+			rendered = cached.text
+		} else {
+			rendered = m.renderEntry(entry, vpWidth, selected)
+			*cached = renderedEntry{
+				text:  rendered,
+				width: vpWidth,
+				sel:   selected,
+			}
+			m.rendersThisFrame++
 		}
-		if selected {
-			rendered = m.theme.Selection.Render(rendered)
-		}
+		spans = append(spans, LineSpan{
+			Entry:     i,
+			StartLine: line,
+			EndLine:   line + strings.Count(rendered, "\n"),
+		})
+		line = spans[len(spans)-1].EndLine + 1
 		sb.WriteString(rendered)
 		sb.WriteString("\n")
 	}
+	m.viewport.SetLineSpans(spans)
 
 	// Thinking block (collapsible, above log section).
 	if len(m.thinking.Lines()) > 0 || m.thinking.Active() {
@@ -2445,8 +2866,145 @@ func (m *Model) syncViewport() {
 		sb.WriteString(m.renderLogSection())
 	}
 
-	m.viewport.SetContent(sb.String())
+	content := sb.String()
+	m.vpLines = 0
+	if content != "" {
+		m.vpLines = strings.Count(content, "\n") + 1
+	}
+	if !m.vpDirty && content == m.vpContent {
+		if m.viewport.FollowMode() {
+			m.viewport.GotoBottom()
+		}
+		return
+	}
+	m.vpContent = content
+	m.vpDirty = false
+	m.viewport.SetContent(content)
 	m.viewport.NotifyContentAdded()
+}
+
+// Reports whether entries that leave the viewport are written to the
+// terminal's native scrollback. The alternate screen has no scrollback,
+// and subagent tabs swap the transcript wholesale, so neither commits.
+func (m Model) commitsScrollback() bool {
+	return !m.fullscreen && !m.tabBar.Visible()
+}
+
+// Prints the entries that scrolled out of the viewport to the terminal
+// above the live frame, so multiplexer copy mode, wheel scroll and the
+// outer terminal can reach the transcript. Returns nil when nothing
+// moved.
+func (m *Model) commitFinished() tea.Cmd {
+	if m.holdCommit || !m.commitsScrollback() {
+		return nil
+	}
+	// Printing above the frame only keeps the scroll math intact while
+	// the transcript frame is exactly one screen tall, so skip when the
+	// size is unknown, the viewport is collapsed, or an overlay or the
+	// help screen has replaced or shrunk the frame.
+	if m.height <= 0 || m.viewport.Height() < 1 {
+		return nil
+	}
+	if m.overlayActive(ovHelp) || m.overlayHeight() > 0 {
+		return nil
+	}
+	if m.viewport.SelectionMode() || !m.viewport.FollowMode() {
+		return nil
+	}
+
+	// Entries fully above the bottom-anchored window are off screen; a
+	// partially visible entry stays framed so no gap opens up.
+	start := m.vpLines - m.viewport.Height()
+	if start <= 0 {
+		return nil
+	}
+
+	var lines []string
+	vpWidth := m.viewport.Width()
+	if vpWidth < 1 {
+		vpWidth = 1
+	}
+	for _, span := range m.viewport.spans {
+		if span.EndLine >= start {
+			break
+		}
+		entry := &m.output[span.Entry]
+		if entry.printed {
+			continue
+		}
+		cached := m.rendered[span.Entry]
+		// Selection exit does not re-sync, so a highlighted render may
+		// still be cached here; never print that styling.
+		if cached.width == vpWidth && !cached.sel {
+			lines = append(lines, cached.text)
+		} else {
+			lines = append(lines, m.renderEntry(*entry, vpWidth, false))
+		}
+		entry.printed = true
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+
+	m.syncViewport()
+	return tea.Println(strings.Join(lines, "\n"))
+}
+
+// Switches between the inline frame and the alternate screen. The alt
+// screen has no scrollback, so leaving it resumes committing, and the
+// pending commit waits until the screen is actually restored.
+func (m *Model) applyFullscreen(fullscreen bool) {
+	if m.fullscreen == fullscreen {
+		return
+	}
+	m.fullscreen = fullscreen
+	if fullscreen {
+		m.screenCmd = tea.EnterAltScreen
+
+		return
+	}
+	m.holdCommit = true
+	m.screenCmd = tea.Sequence(
+		tea.ExitAltScreen,
+		func() tea.Msg { return screenSettledMsg{} },
+	)
+}
+
+// Renders one output entry at the given width, applying selection.
+func (m *Model) renderEntry(
+	entry outputEntry,
+	width int,
+	selected bool,
+) string {
+	// Strip incomplete ANSI sequences before styling.
+	text := StripPartialANSI(entry.text)
+	var rendered string
+	switch entry.kind {
+	case "user":
+		rendered = m.theme.UserInput.Width(width).Render("❯ " + text)
+	case "agent":
+		rendered = m.theme.AgentReply.Width(width).Render(text)
+	case "tool":
+		rendered = m.theme.ToolRunning.Width(width).Render("⟳ " + text)
+	case "error":
+		rendered = m.theme.Error.Width(width).Render("✗ " + text)
+	case "memory":
+		rendered = m.theme.StatusKey.Width(width).Render("  " + text)
+	case "image":
+		rendered = m.theme.StatusKey.Width(width).Render("  " + text)
+	}
+	if selected {
+		rendered = m.theme.Selection.Render(rendered)
+	}
+
+	return rendered
+}
+
+// Discards cached renders after the output slice is replaced wholesale.
+func (m *Model) invalidateRenderCache() {
+	m.rendered = m.rendered[:0]
+	m.vpContent = ""
+	m.vpDirty = true
 }
 
 // Calculates the total height of non-viewport fixed chrome.
@@ -2487,8 +3045,16 @@ func (m *Model) ensureLayout() {
 	if m.height <= 0 {
 		return
 	}
+	m.ensureLayoutWithOverlayHeight(m.overlayHeight())
+}
 
-	vpHeight := m.height - m.fixedHeight() - m.overlayHeight()
+// Sets the viewport height using the rendered overlay rows.
+func (m *Model) ensureLayoutWithOverlayHeight(overlayHeight int) {
+	if m.height <= 0 {
+		return
+	}
+
+	vpHeight := m.height - m.fixedHeight() - overlayHeight
 	if vpHeight < 0 {
 		vpHeight = 0
 	}
@@ -2496,39 +3062,58 @@ func (m *Model) ensureLayout() {
 	m.viewport.SetHeight(vpHeight)
 }
 
+// Renders active overlays in their priority order.
+func (m Model) overlayViews() []string {
+	var views []string
+	for _, o := range overlayOrder {
+		if o == ovHelp || !m.overlayActive(o) {
+			continue
+		}
+		if view := m.overlayView(o); view != "" {
+			views = append(views, view)
+		}
+	}
+
+	return views
+}
+
+// Renders one overlay.
+func (m Model) overlayView(o overlay) string {
+	switch o {
+	case ovHalt:
+		return strings.TrimSuffix(m.renderHaltPrompt(m.width), "\n")
+	case ovPermission:
+		return strings.TrimSuffix(
+			m.renderPermissionPrompt(m.width), "\n",
+		)
+	case ovSecret:
+		return strings.TrimSuffix(m.renderSecretPrompt(m.width), "\n")
+	case ovPalette:
+		return strings.TrimSuffix(m.renderPaletteWithFilter(), "\n")
+	case ovModelSelector:
+		return strings.TrimSuffix(m.renderModelSelector(), "\n")
+	case ovSearch:
+		return strings.TrimSuffix(m.renderReverseSearch(), "\n")
+	case ovCompletion:
+		return strings.TrimSuffix(m.renderCompletionPopup(), "\n")
+	}
+
+	return ""
+}
+
+// Calculates height from the same overlay strings that View renders.
+func overlayViewsHeight(views []string) int {
+	height := 0
+	for _, view := range views {
+		height += lipgloss.Height(view)
+	}
+
+	return height
+}
+
 // Calculates total height of active overlay popups.
 func (m Model) overlayHeight() int {
-	h := 0
-
-	if m.commandPalette.Visible() {
-		pal := strings.TrimSuffix(m.renderPaletteWithFilter(), "\n")
-		h += strings.Count(pal, "\n") + 1
-	}
-
-	if m.showCompletion && len(m.complMatches) > 0 {
-		compl := strings.TrimSuffix(m.renderCompletionPopup(), "\n")
-		h += strings.Count(compl, "\n") + 1
-	}
-
-	if m.permission != nil {
-		perm := strings.TrimSuffix(
-			m.renderPermissionPrompt(m.width),
-			"\n",
-		)
-		h += strings.Count(perm, "\n") + 1
-	}
-
-	if m.haltPrompt {
-		halt := strings.TrimSuffix(m.renderHaltPrompt(m.width), "\n")
-		h += strings.Count(halt, "\n") + 1
-	}
-
-	if m.showReverseSearch {
-		rev := strings.TrimSuffix(m.renderReverseSearch(), "\n")
-		h += strings.Count(rev, "\n") + 1
-	}
-
-	return h
+	return overlayViewsHeight(m.overlayViews())
 }
 
 // Returns the number of visual lines the input prompt occupies.
@@ -2607,13 +3192,14 @@ func (m Model) helpContentHeight() int {
 
 // Renders the entire UI.
 func (m Model) View() string {
-	m.ensureLayout()
-
-	// Help overlay takes full screen when visible.
+	// Help replaces the frame instead of stacking with inline overlays.
 	if m.showHelp != nil && m.showHelp.Visible() {
+		m.ensureLayout()
 		return m.renderHelpOverlay()
 	}
 
+	overlays := m.overlayViews()
+	m.ensureLayoutWithOverlayHeight(overlayViewsHeight(overlays))
 	var sections []string
 
 	// Output pane (top, scrollable).
@@ -2628,35 +3214,8 @@ func (m Model) View() string {
 		)
 	}
 
-	// Command palette overlay.
-	if m.commandPalette.Visible() {
-		sections = append(
-			sections,
-			strings.TrimSuffix(m.renderPaletteWithFilter(), "\n"),
-		)
-	}
-
-	// Completion popup.
-	if m.showCompletion && len(m.complMatches) > 0 {
-		popup := strings.TrimSuffix(m.renderCompletionPopup(), "\n")
-		sections = append(sections, popup)
-	}
-
-	// Permission prompt.
-	if m.permission != nil {
-		perm := strings.TrimSuffix(
-			m.renderPermissionPrompt(m.width),
-			"\n",
-		)
-		sections = append(sections, perm)
-	}
-
-	// Halt-all confirmation prompt.
-	if m.haltPrompt {
-		sections = append(
-			sections,
-			strings.TrimSuffix(m.renderHaltPrompt(m.width), "\n"),
-		)
+	for _, overlay := range overlays {
+		sections = append(sections, overlay)
 	}
 
 	// Upper separator.
@@ -2719,14 +3278,6 @@ func (m Model) View() string {
 		sections,
 		strings.TrimRight(promptSection.String(), "\n"),
 	)
-
-	// Reverse-i-search overlay.
-	if m.showReverseSearch {
-		sections = append(
-			sections,
-			strings.TrimSuffix(m.renderReverseSearch(), "\n"),
-		)
-	}
 
 	// Lower separator.
 	sections = append(sections, m.renderSeparator(""))
@@ -3013,6 +3564,7 @@ func (m *Model) switchSessionTab(id string) {
 func (m *Model) loadTabOutput(id string) {
 	if id == m.session.ID() && m.parentOutput != nil {
 		m.output = m.parentOutput
+		m.invalidateRenderCache()
 		m.syncViewport()
 		return
 	}
@@ -3044,6 +3596,7 @@ func (m *Model) loadTabOutput(id string) {
 		}
 	}
 	m.output = out
+	m.invalidateRenderCache()
 	m.syncViewport()
 }
 
@@ -3098,6 +3651,7 @@ func (m *Model) clearSubagentTabs() {
 	if m.parentOutput != nil {
 		m.output = m.parentOutput
 		m.parentOutput = nil
+		m.invalidateRenderCache()
 		m.syncViewport()
 	}
 }
@@ -3241,17 +3795,723 @@ func (m Model) handlePaletteKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// Opens the selector with the current platform and model selected.
+func (m *Model) openModelSelector(pane modelSelectorPane) tea.Cmd {
+	m.selectorVisible = true
+	m.selectorPane = pane
+	m.selectorPlatformFilter = ""
+	m.selectorModelFilter = ""
+	m.selectorReasoningFilter = ""
+	m.selectorReasoningChanged = false
+	m.selectorPlatformChanged = false
+	m.selectorModels = nil
+	m.selectorError = ""
+	m.selectorPlatform = ""
+	m.selectorModel = m.model
+	if m.configOverrider != nil {
+		cfg := m.configOverrider.Config()
+		m.selectorPlatform = cfg.Provider
+		if cfg.Model != "" {
+			m.selectorModel = cfg.Model
+		}
+	}
+	if m.selectorPlatform == "" && m.provider != nil {
+		m.selectorPlatform = m.provider.Name()
+	}
+	if m.selectorPlatform == "opencode_zen" &&
+		llm.IsOpenCodeGoModel(m.selectorModel) {
+		m.selectorPlatform = llm.OpenCodeGoPlatform
+	}
+	m.refreshSelectorReasoning(true)
+	return m.reloadSelectorModels()
+}
+
+// Returns a config copy populated with the pending selector values.
+func (m Model) selectorConfig() config.Config {
+	cfg := config.DefaultConfig()
+	if m.configOverrider != nil {
+		cfg = m.configOverrider.Config()
+	}
+	cfg.Provider = selectorProviderName(m.selectorPlatform)
+	cfg.Model = selectorModelForPlatform(
+		m.selectorPlatform, m.selectorModel,
+	)
+	return cfg
+}
+
+// Returns the configured provider for a selector platform value.
+func selectorProviderName(platform string) string {
+	if platform == llm.OpenCodeGoPlatform {
+		return "opencode_zen"
+	}
+	return platform
+}
+
+// Returns a model ID routed through the selected OpenCode platform.
+func selectorModelForPlatform(platform, model string) string {
+	switch platform {
+	case llm.OpenCodeGoPlatform:
+		return llm.OpenCodeGoModelID(model)
+	case "opencode_zen":
+		return llm.OpenCodeZenModelID(model)
+	default:
+		return model
+	}
+}
+
+// Refreshes the reasoning choice for the selected platform and model.
+func (m *Model) refreshSelectorReasoning(reset bool) {
+	cfg := m.selectorConfig()
+	options := llm.ReasoningOptions(cfg, cfg.Model)
+	if reset {
+		m.selectorReasoning = llm.EffectiveReasoningEffort(
+			cfg, cfg.Model,
+		)
+	}
+	if !containsString(options, m.selectorReasoning) {
+		m.selectorReasoning = ""
+		m.selectorReasoningChanged = false
+	}
+	if len(options) == 0 && m.selectorPane == selectorReasoning {
+		m.selectorPane = selectorModel
+	}
+}
+
+// Reports whether values contains value.
+func containsString(values []string, value string) bool {
+	for _, candidate := range values {
+		if candidate == value {
+			return true
+		}
+	}
+	return false
+}
+
+// Fetches current model capabilities without blocking an update.
+func (m Model) fetchModelInfo() tea.Cmd {
+	if m.provider == nil {
+		return nil
+	}
+	provider, model := m.provider, m.model
+	platform := provider.Name()
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(
+			context.Background(), 5*time.Second,
+		)
+		defer cancel()
+		info, err := provider.ModelInfo(ctx, model)
+		return modelInfoMsg{
+			platform: platform, model: model, info: info, err: err,
+		}
+	}
+}
+
+// Starts a catalog request for the selected platform and model.
+func (m *Model) fetchSelectorModels() tea.Cmd {
+	generation := m.selectorGeneration
+	platform := m.selectorPlatform
+	providerName := selectorProviderName(platform)
+	model := selectorModelForPlatform(platform, m.selectorModel)
+	ctx, cancel := context.WithTimeout(
+		context.Background(), 5*time.Second,
+	)
+	m.selectorCancel = cancel
+	var cfg config.Config
+	var provider llm.Provider
+	if m.provider != nil && m.provider.Name() == providerName {
+		provider = m.provider
+	} else if m.configOverrider != nil {
+		cfg = m.configOverrider.Config()
+		cfg.Provider = providerName
+		cfg.Model = model
+	}
+	return func() tea.Msg {
+		defer cancel()
+		if provider == nil && cfg.Provider != "" {
+			var err error
+			provider, err = llm.NewProvider(cfg)
+			if err != nil {
+				return modelCatalogMsg{
+					generation: generation, platform: platform,
+					err: err,
+				}
+			}
+		}
+		lister, ok := provider.(llm.ModelLister)
+		if !ok {
+			return modelCatalogMsg{
+				generation: generation, platform: platform,
+				err: fmt.Errorf("platform does not list models"),
+			}
+		}
+		models, err := lister.ListModels(ctx, model)
+		return modelCatalogMsg{
+			generation: generation, platform: platform,
+			models: models, err: err,
+		}
+	}
+}
+
+// Starts a fresh catalog request and invalidates earlier results.
+func (m *Model) reloadSelectorModels() tea.Cmd {
+	m.cancelSelectorFetch()
+	m.selectorGeneration++
+	m.selectorLoading = true
+	m.selectorError = ""
+	return m.fetchSelectorModels()
+}
+
+// Delays a catalog request so rapid platform changes collapse to one fetch.
+func (m *Model) scheduleSelectorModels() tea.Cmd {
+	m.cancelSelectorFetch()
+	m.selectorGeneration++
+	generation := m.selectorGeneration
+	platform := m.selectorPlatform
+	m.selectorLoading = true
+	m.selectorError = ""
+	return tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg {
+		return modelCatalogFetchMsg{
+			generation: generation, platform: platform,
+		}
+	})
+}
+
+// Cancels a running catalog request, if one exists.
+func (m *Model) cancelSelectorFetch() {
+	if m.selectorCancel != nil {
+		m.selectorCancel()
+		m.selectorCancel = nil
+	}
+}
+
+// Returns the registered provider choices.
+func (m Model) selectorPlatforms() []string {
+	key, ok := config.LookupKey("provider")
+	if !ok {
+		return nil
+	}
+	platforms := append([]string(nil), key.Enum...)
+	return append(platforms, llm.OpenCodeGoPlatform)
+}
+
+// Returns provider choices matching the platform filter.
+func (m Model) filteredSelectorPlatforms() []string {
+	var items []string
+	filter := strings.ToLower(m.selectorPlatformFilter)
+	for _, platform := range m.selectorPlatforms() {
+		if filter == "" || fuzzyMatch(platform, filter) {
+			items = append(items, platform)
+		}
+	}
+	return items
+}
+
+// Returns filtered catalog models and pins the selected model if absent.
+func (m Model) filteredSelectorModels() []llm.ModelSummary {
+	models := append([]llm.ModelSummary(nil), m.selectorModels...)
+	found := false
+	for _, model := range models {
+		if model.ID == m.selectorModel {
+			found = true
+			break
+		}
+	}
+	if m.selectorModel != "" && !found {
+		models = append([]llm.ModelSummary{{ID: m.selectorModel}}, models...)
+	}
+	filter := strings.ToLower(m.selectorModelFilter)
+	if filter == "" {
+		return models
+	}
+	var filtered []llm.ModelSummary
+	for _, model := range models {
+		if fuzzyMatch(model.ID, filter) ||
+			fuzzyMatch(model.FormatSummary(), filter) {
+			filtered = append(filtered, model)
+		}
+	}
+	return filtered
+}
+
+// Reports whether the selected model has reasoning choices.
+func (m Model) selectorReasoningAvailable() bool {
+	cfg := m.selectorConfig()
+	return len(llm.ReasoningOptions(cfg, cfg.Model)) > 0
+}
+
+// Returns reasoning choices matching the reasoning filter.
+func (m Model) filteredSelectorReasoning() []string {
+	cfg := m.selectorConfig()
+	items := []string{"default"}
+	items = append(items, llm.ReasoningOptions(cfg, cfg.Model)...)
+	filter := strings.ToLower(m.selectorReasoningFilter)
+	if filter == "" {
+		return items
+	}
+	var filtered []string
+	for _, item := range items {
+		if fuzzyMatch(item, filter) {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered
+}
+
+// Returns display labels for the active selector pane.
+func (m Model) selectorPaneItems() []string {
+	switch m.selectorPane {
+	case selectorPlatform:
+		return m.filteredSelectorPlatforms()
+	case selectorReasoning:
+		return m.filteredSelectorReasoning()
+	default:
+		return m.selectorModelLabels()
+	}
+}
+
+// Returns the filtered model labels with confirmed capability hints.
+func (m Model) selectorModelLabels() []string {
+	models := m.filteredSelectorModels()
+	items := make([]string, len(models))
+	selectedModel := selectorModelForPlatform(
+		m.selectorPlatform, m.selectorModel,
+	)
+	for i, model := range models {
+		items[i] = model.FormatSummary()
+		if model.ID == selectedModel && m.provider != nil &&
+			m.provider.Name() == selectorProviderName(m.selectorPlatform) {
+			if m.modelInfo.SupportsTools {
+				items[i] += "  tools"
+			}
+			if m.modelInfo.SupportsVision {
+				items[i] += "  vision"
+			}
+		}
+	}
+	return items
+}
+
+// Returns the selected row index in the active pane.
+func (m Model) selectorPaneIndex() int {
+	items := m.selectorPaneItems()
+	selected := m.selectorSelectedValue()
+	for i, item := range items {
+		if m.selectorPane == selectorModel {
+			if models := m.filteredSelectorModels(); i < len(models) &&
+				models[i].ID == selected {
+				return i
+			}
+		} else if item == selected {
+			return i
+		}
+	}
+	return 0
+}
+
+// Reports whether the active pane has a selected visible row.
+func (m Model) selectorHasSelection() bool {
+	switch m.selectorPane {
+	case selectorPlatform:
+		return containsString(
+			m.filteredSelectorPlatforms(), m.selectorPlatform,
+		)
+	case selectorModel:
+		for _, model := range m.filteredSelectorModels() {
+			if model.ID == m.selectorModel {
+				return true
+			}
+		}
+		return false
+	case selectorReasoning:
+		return containsString(
+			m.filteredSelectorReasoning(), m.selectorSelectedValue(),
+		)
+	}
+	return false
+}
+
+// Returns the selected value for the active pane.
+func (m Model) selectorSelectedValue() string {
+	switch m.selectorPane {
+	case selectorPlatform:
+		return m.selectorPlatform
+	case selectorReasoning:
+		if m.selectorReasoning == "" {
+			return "default"
+		}
+		return m.selectorReasoning
+	default:
+		return m.selectorModel
+	}
+}
+
+// Selects value in the active pane and schedules dependent work.
+func (m *Model) selectSelectorValue(value string) tea.Cmd {
+	m.selectorError = ""
+	switch m.selectorPane {
+	case selectorPlatform:
+		if value == m.selectorPlatform {
+			return nil
+		}
+		m.selectorPlatform = value
+		if m.selectorModel != "" {
+			m.selectorModel = selectorModelForPlatform(
+				value, m.selectorModel,
+			)
+		}
+		m.selectorReasoningChanged = false
+		m.selectorPlatformChanged = true
+		m.selectorModelFilter = ""
+		m.refreshSelectorReasoning(true)
+		return m.scheduleSelectorModels()
+	case selectorModel:
+		if value != m.selectorModel {
+			m.selectorModel = value
+			m.selectorReasoningChanged = false
+			m.refreshSelectorReasoning(true)
+		}
+	case selectorReasoning:
+		next := value
+		if value == "default" {
+			next = ""
+		}
+		if next != m.selectorReasoning {
+			m.selectorReasoning = next
+			m.selectorReasoningChanged = true
+		}
+	}
+	return nil
+}
+
+// Moves the active pane selection and schedules dependent work.
+func (m *Model) moveSelector(delta int) tea.Cmd {
+	items := m.selectorPaneItems()
+	if len(items) == 0 {
+		return nil
+	}
+	index := m.selectorPaneIndex()
+	if !m.selectorHasSelection() && delta > 0 {
+		index = -1
+	}
+	index += delta
+	index = (index%len(items) + len(items)) % len(items)
+	if m.selectorPane == selectorModel {
+		models := m.filteredSelectorModels()
+		return m.selectSelectorValue(models[index].ID)
+	}
+	return m.selectSelectorValue(items[index])
+}
+
+// Updates the active pane filter and selects its first result.
+func (m *Model) setSelectorFilter(filter string) tea.Cmd {
+	m.selectorError = ""
+	switch m.selectorPane {
+	case selectorPlatform:
+		m.selectorPlatformFilter = filter
+		items := m.filteredSelectorPlatforms()
+		if len(items) > 0 {
+			return m.selectSelectorValue(items[0])
+		}
+	case selectorModel:
+		m.selectorModelFilter = filter
+		models := m.filteredSelectorModels()
+		if len(models) > 0 {
+			return m.selectSelectorValue(models[0].ID)
+		}
+	case selectorReasoning:
+		m.selectorReasoningFilter = filter
+		items := m.filteredSelectorReasoning()
+		if len(items) > 0 {
+			return m.selectSelectorValue(items[0])
+		}
+	}
+	return nil
+}
+
+// Returns the filter text for the active pane.
+func (m Model) activeSelectorFilter() string {
+	switch m.selectorPane {
+	case selectorPlatform:
+		return m.selectorPlatformFilter
+	case selectorReasoning:
+		return m.selectorReasoningFilter
+	default:
+		return m.selectorModelFilter
+	}
+}
+
+// Closes the selector and invalidates outstanding catalog results.
+func (m *Model) closeModelSelector() {
+	m.cancelSelectorFetch()
+	m.selectorVisible = false
+	m.selectorGeneration++
+	m.selectorLoading = false
+}
+
+// Validates and applies the selected platform, model, and effort.
+func (m *Model) applyModelSelector() tea.Cmd {
+	if m.running {
+		m.selectorError = "wait for the current turn to finish"
+		return nil
+	}
+	if m.configOverrider == nil || m.provider == nil ||
+		m.configOverrider.Provider() == nil {
+		m.selectorError = "Config override not available."
+		return nil
+	}
+	if m.selectorPlatformChanged && m.selectorLoading {
+		m.selectorError = "wait for models to load before applying"
+		return nil
+	}
+	if m.selectorModel == "" {
+		m.selectorError = "model is required"
+		return nil
+	}
+	if len(m.selectorPaneItems()) == 0 || !m.selectorHasSelection() {
+		m.selectorError = "no selection in active pane"
+		return nil
+	}
+	paths := []string{"provider", "model"}
+	provider := selectorProviderName(m.selectorPlatform)
+	routedModel := selectorModelForPlatform(
+		m.selectorPlatform, m.selectorModel,
+	)
+	values := []string{provider, routedModel}
+	cfg := m.selectorConfig()
+	reasoningOptions := llm.ReasoningOptions(cfg, cfg.Model)
+	if m.selectorReasoning != "" &&
+		!containsString(reasoningOptions, m.selectorReasoning) {
+		if len(reasoningOptions) == 0 {
+			m.selectorError = "reasoning is not supported for selected model"
+		} else {
+			m.selectorError = fmt.Sprintf(
+				"unsupported reasoning effort %q (want %s)",
+				m.selectorReasoning,
+				strings.Join(reasoningOptions, "|"),
+			)
+		}
+		return nil
+	}
+	if len(reasoningOptions) > 0 && m.selectorReasoningChanged {
+		paths = append(paths, fmt.Sprintf(
+			"models[%q].reasoning_effort", routedModel,
+		))
+		values = append(values, m.selectorReasoning)
+	}
+	message, err := m.configOverrider.SetMany(paths, values, agent.SetOptions{})
+	if errors.Is(err, agent.ErrModelSelectionUnchanged) {
+		m.closeModelSelector()
+		return nil
+	}
+	if err != nil {
+		m.selectorError = err.Error()
+		return nil
+	}
+	m.provider = m.configOverrider.Provider()
+	m.model = routedModel
+	m.modelInfo = llm.ModelInfo{}
+	m.refreshConfigCompletions()
+	m.closeModelSelector()
+	m.output = append(m.output, outputEntry{kind: "agent", text: message})
+	m.syncViewport()
+	return m.fetchModelInfo()
+}
+
+// Handles keyboard input while the selector is open.
+func (m Model) handleModelSelectorKey(
+	msg tea.KeyMsg,
+) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "ctrl+c":
+		return m, tea.Quit
+	case "esc", "ctrl+o":
+		m.closeModelSelector()
+		return m, nil
+	case "ctrl+r":
+		return m, m.reloadSelectorModels()
+	case "tab", "shift+tab":
+		count := 2
+		if m.selectorReasoningAvailable() {
+			count = 3
+		}
+		if msg.String() == "tab" {
+			m.selectorPane = (m.selectorPane + 1) % modelSelectorPane(count)
+		} else {
+			m.selectorPane = (m.selectorPane - 1 +
+				modelSelectorPane(count)) % modelSelectorPane(count)
+		}
+		return m, nil
+	case "up":
+		return m, m.moveSelector(-1)
+	case "down":
+		return m, m.moveSelector(1)
+	case "enter":
+		return m, m.applyModelSelector()
+	case "backspace", "delete":
+		filter := []rune(m.activeSelectorFilter())
+		if len(filter) > 0 {
+			filter = filter[:len(filter)-1]
+		}
+		return m, m.setSelectorFilter(string(filter))
+	}
+	if msg.Type == tea.KeyRunes {
+		return m, m.setSelectorFilter(
+			m.activeSelectorFilter() + string(msg.Runes),
+		)
+	}
+	return m, nil
+}
+
+// Renders the linked platform, model, and optional reasoning panes.
+func (m Model) renderModelSelector() string {
+	panes := 2
+	if m.selectorReasoningAvailable() {
+		panes = 3
+	}
+	width := m.width
+	if width <= 0 {
+		width = 80
+	}
+	paneWidth := (width - (panes-1)*2) / panes
+	if paneWidth < 12 {
+		paneWidth = 12
+	}
+	rows := m.itemBudget(3, 2)
+	parts := []string{
+		m.renderSelectorPane(
+			"Platform", m.filteredSelectorPlatforms(),
+			m.selectorPlatform, selectorPlatform, paneWidth, rows,
+		),
+		m.renderSelectorModelPane(paneWidth, rows),
+	}
+	if panes == 3 {
+		selected := m.selectorReasoning
+		if selected == "" {
+			selected = "default"
+		}
+		parts = append(parts, m.renderSelectorPane(
+			"Reasoning", m.filteredSelectorReasoning(), selected,
+			selectorReasoning, paneWidth, rows,
+		))
+	}
+	var b strings.Builder
+	b.WriteString(m.theme.PopupTitle.Render(" Model Selector") + "\n")
+	b.WriteString(lipgloss.JoinHorizontal(
+		lipgloss.Top, parts[0], "  ", parts[1],
+		func() string {
+			if len(parts) == 3 {
+				return "  " + parts[2]
+			}
+			return ""
+		}(),
+	) + "\n")
+	status := ""
+	if m.selectorLoading {
+		status = "loading models..."
+	} else if m.selectorError != "" {
+		status = m.selectorError
+	}
+	b.WriteString(m.theme.PopupDesc.Render(status) + "\n")
+	b.WriteString(m.theme.FilterBox.Render(
+		" filter: "+m.activeSelectorFilter()+"_",
+	) + "\n")
+	b.WriteString(m.theme.PopupDesc.Render(
+		" tab: next pane   enter: apply   esc: cancel",
+	))
+	return b.String()
+}
+
+// Renders model labels with confirmed capability hints.
+func (m Model) renderSelectorModelPane(width, rows int) string {
+	return m.renderSelectorPane(
+		"Model", m.selectorModelLabels(), m.selectorModel,
+		selectorModel, width, rows,
+	)
+}
+
+// Renders one selector pane with its visible selection.
+func (m Model) renderSelectorPane(
+	title string, items []string, selected string,
+	pane modelSelectorPane, width, rows int,
+) string {
+	var b strings.Builder
+	heading := m.theme.PopupDesc.Render(" " + title)
+	if m.selectorPane == pane {
+		heading = m.theme.PopupTitle.Render(" " + title)
+	}
+	b.WriteString(lipgloss.NewStyle().Width(width).MaxWidth(width).Render(
+		heading,
+	) + "\n")
+	selectedIndex := 0
+	selectedFound := false
+	if pane == selectorModel {
+		models := m.filteredSelectorModels()
+		for i, model := range models {
+			if model.ID == selected {
+				selectedIndex = i
+				selectedFound = true
+				break
+			}
+		}
+	} else {
+		for i, item := range items {
+			if item == selected {
+				selectedIndex = i
+				selectedFound = true
+				break
+			}
+		}
+	}
+	maxRows := rows
+	if maxRows < 1 {
+		maxRows = 1
+	}
+	start := 0
+	if len(items) > maxRows {
+		start = selectedIndex - maxRows/2
+		if start+maxRows > len(items) {
+			start = len(items) - maxRows
+		}
+		if start < 0 {
+			start = 0
+		}
+	}
+	end := start + maxRows
+	if end > len(items) {
+		end = len(items)
+	}
+	if len(items) == 0 {
+		b.WriteString(m.theme.PopupDesc.Render(" (no matches)"))
+	} else {
+		for i := start; i < end; i++ {
+			prefix := "  "
+			text := m.theme.PopupItem.Render(items[i])
+			if selectedFound && i == selectedIndex {
+				prefix = "▸ "
+				if m.selectorPane == pane {
+					text = m.theme.PopupSelect.Render(items[i])
+				}
+			}
+			line := lipgloss.NewStyle().Width(width).MaxWidth(width).
+				Render(prefix + text)
+			b.WriteString(line)
+			if i+1 < end {
+				b.WriteString("\n")
+			}
+		}
+	}
+	return b.String()
+}
+
 // Routes key events when reverse-i-search is visible.
 func (m Model) handleReverseSearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
 	case tea.KeyEsc:
 		m.reverseSearch.Dismiss()
-		m.showReverseSearch = false
 		return m, nil
 	case tea.KeyEnter:
 		sel := m.reverseSearch.Selected()
 		m.reverseSearch.Dismiss()
-		m.showReverseSearch = false
 		if sel != "" {
 			m.textarea.SetValue(sel)
 		}

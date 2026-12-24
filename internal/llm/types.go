@@ -93,6 +93,7 @@ type ModelInfo struct {
 	MaxOutputTokens int
 	SupportsTools   bool
 	SupportsVision  bool
+	ToolCalling     string
 }
 
 // ModelSummary holds basic info about a model from the platform's

@@ -13,7 +13,6 @@ import (
 	"shmorby/internal/llm"
 	"shmorby/internal/util"
 	"shmorby/internal/xdg"
-	"shmorby/internal/xuuid"
 )
 
 // ImageRef points at an image persisted next to the session store.
@@ -69,7 +68,7 @@ type Session struct {
 
 // Returns a new empty Session with a generated UUID.
 func New() *Session {
-	id, _ := xuuid.New()
+	id, _ := util.NewUUID()
 
 	return &Session{
 		id:       id,

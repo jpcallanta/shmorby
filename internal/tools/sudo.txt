@@ -1,6 +1,10 @@
 ## sudo
 
-Executes a command with sudo -n (non-interactive).
+Executes a command with sudo. Authentication is operator-configured
+via tools.sudo.auth (passwordless|prompt|file|askpass; default
+passwordless). Passwords are never accepted as tool arguments and
+never returned to the model. Interactive prompts are out-of-band and
+masked.
 
 Parameters:
 - `command` (required, string): command to execute with sudo

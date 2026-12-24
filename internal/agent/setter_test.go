@@ -1,8 +1,13 @@
 package agent
 
 import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"shmorby/internal/config"
 	ctxcomp "shmorby/internal/context"
@@ -14,10 +19,9 @@ import (
 // fake components for testing.
 func overriderForTest(t *testing.T) *ConfigOverrider {
 	t.Helper()
-	cfg := config.Config{
-		Provider: "ollama",
-		Model:    "test-model",
-	}
+	cfg := config.DefaultConfig()
+	cfg.Provider = "ollama"
+	cfg.Model = "test-model"
 	cfg.Agent.Default = "operate"
 	cfg.Agent.MaxToolIterations = 20
 	cfg.Tools.Timeout = 120
@@ -358,12 +362,18 @@ func TestSet_UnknownParam_Error(t *testing.T) {
 	}
 }
 
-// TestSet_RequiresRestart_Error verifies requires-restart param is rejected.
-func TestSet_RequiresRestart_Error(t *testing.T) {
+// TestSet_RequiresRestart_Succeeds verifies deferred config keys are accepted.
+func TestSet_RequiresRestart_Succeeds(t *testing.T) {
 	co := overriderForTest(t)
-	_, err := co.Set("ollama.base_url", "http://new-url:11434")
-	if err == nil {
-		t.Fatal("expected error for requires-restart param")
+	msg, err := co.Set("ollama.base_url", "http://new-url:11434")
+	if err != nil {
+		t.Fatalf("Set() error = %v", err)
+	}
+	if !strings.Contains(msg, "restart to apply") {
+		t.Errorf("message = %q, want restart marker", msg)
+	}
+	if got := co.Config().Ollama.BaseURL; got != "http://new-url:11434" {
+		t.Errorf("base URL = %q, want new value", got)
 	}
 }
 
@@ -458,7 +468,7 @@ func TestSet_AgentShell_String(t *testing.T) {
 	}
 }
 
-// TestSet_RequiresRestart_Nested verifies more requires-restart params.
+// TestSet_RequiresRestart_Nested verifies deferred keys accept values.
 func TestSet_RequiresRestart_Nested(t *testing.T) {
 	tests := []struct {
 		param string
@@ -466,13 +476,17 @@ func TestSet_RequiresRestart_Nested(t *testing.T) {
 	}{
 		{"openai.api_key", "sk-test"},
 		{"openai.base_url", "http://localhost"},
+		{"openai.platform", "openai"},
+		{"openai.auth", "bearer"},
 		{"openai.organization", "org-test"},
 		{"openai.timeout", "30"},
+		{"openrouter.api", "responses"},
 		{"openrouter.api_key", "sk-test"},
+		{"opencode_zen.api", "responses"},
 		{"opencode_zen.api_key", "sk-test"},
 		{"opencode_zen.base_url", "http://localhost"},
 		{"scope.workdir", "/tmp"},
-		{"scope.instructions", "test"},
+		{"scope.instructions", "[test]"},
 		{"memory.db_path", "/tmp/db"},
 		{"memory.max_entries", "500"},
 		{"memory.embedding.provider", "openai"},
@@ -489,68 +503,36 @@ func TestSet_RequiresRestart_Nested(t *testing.T) {
 	co := overriderForTest(t)
 	for _, tc := range tests {
 		t.Run(tc.param, func(t *testing.T) {
-			_, err := co.Set(tc.param, tc.value)
-			if err == nil {
-				t.Errorf("expected error for %q", tc.param)
+			msg, err := co.Set(tc.param, tc.value)
+			if err != nil {
+				t.Fatalf("Set() error = %v", err)
+			}
+			if !strings.Contains(msg, "restart to apply") {
+				t.Errorf("message = %q, want restart marker", msg)
 			}
 		})
 	}
 }
 
-// changeableKeys are the /set keys that change at runtime. "apikey" is
-// intentionally absent: secrets must not be echoed in /help output.
-var changeableKeys = []string{
-	"provider", "model",
-	"agent.default", "agent.max_tool_iterations", "agent.shell",
-	"tools.timeout", "tools.shell.enabled", "tools.sudo.enabled",
-	"tools.aws.enabled",
-	"permission.shell", "permission.ssh", "permission.sudo",
-	"permission.aws", "permission.find", "permission.file_read",
-	"permission.file_edit", "permission.file_write", "permission.grep",
-	"permission.interactive",
-	"tui.fullscreen", "tui.mouse", "tui.theme", "tui.glamour.enabled",
-	"tui.logging.default_level", "tui.logging.enabled",
-	"memory.auto_capture",
-	"context.mode", "context.enabled", "context.threshold",
-	"context.offload_to_memory",
-}
-
-// TestOverrideableParams_MatchesChangeableSet verifies the /set cases and
-// the /help param list stay in sync in both directions, so a future param
-// accepted by Set() without being surfaced in /help output fails.
-func TestOverrideableParams_MatchesChangeableSet(t *testing.T) {
+// TestOverrideableParams_MatchesRegistry verifies help follows the registry.
+func TestOverrideableParams_MatchesRegistry(t *testing.T) {
 	co := overriderForTest(t)
-	params := co.OverrideableParams()
-
-	got := make(map[string]bool, len(params))
-	for _, p := range params {
-		if got[p.Key] {
-			t.Errorf("duplicate param %q in OverrideableParams", p.Key)
+	got := make(map[string]bool)
+	for _, param := range co.OverrideableParams() {
+		if got[param.Key] {
+			t.Errorf("duplicate param %q in OverrideableParams", param.Key)
 		}
-		got[p.Key] = true
+		got[param.Key] = true
 	}
-
-	for _, key := range changeableKeys {
-		if !got[key] {
-			t.Errorf(
-				"changeable /set key %q missing from OverrideableParams "+
-					"(add it to /help output)", key,
-			)
-		}
-	}
-	for key := range got {
-		found := false
-		for _, expected := range changeableKeys {
-			if key == expected {
-				found = true
-				break
+	for _, key := range config.Registry() {
+		if key.Secret {
+			if got[key.Path] {
+				t.Errorf("secret key %q is exposed in help", key.Path)
 			}
+			continue
 		}
-		if !found {
-			t.Errorf(
-				"OverrideableParams lists %q but Set() has no "+
-					"runtime-changeable case for it", key,
-			)
+		if !got[key.Path] {
+			t.Errorf("registry key %q missing from help", key.Path)
 		}
 	}
 }
@@ -670,7 +652,7 @@ func TestSet_TUIFullscreen(t *testing.T) {
 	}
 }
 
-// Verifies tui.mouse toggle.
+// Verifies tui.mouse is deferred until restart.
 func TestSet_TUIMouse(t *testing.T) {
 	co := overriderForTest(t)
 
@@ -683,27 +665,32 @@ func TestSet_TUIMouse(t *testing.T) {
 		t.Error("expected TUI.Mouse = true")
 	}
 
-	if msg == "" {
-		t.Error("expected non-empty confirmation")
+	if !strings.Contains(msg, "restart to apply") {
+		t.Errorf("message = %q, want restart marker", msg)
 	}
 }
 
-// TestSet_RequiresRestart_PrefixMatch verifies prefix-based rejections.
-func TestSet_RequiresRestart_PrefixMatch(t *testing.T) {
-	co := overriderForTest(t)
-	tests := []string{
-		"permission.presets",
-		"permission.rules",
-		"tui.nav.follow_mode",
-		"tui.nav.keybinds.session_new",
+// TestSet_DeferredFamilies verifies deferred configuration families work.
+func TestSet_DeferredFamilies(t *testing.T) {
+	tests := []struct{ path, value string }{
+		{"permission.presets", "[safe]"},
+		{"permission.rules", "[{match: '*.txt', action: deny}]"},
+		{"tui.nav.follow_mode", "false"},
 	}
-	for _, param := range tests {
-		t.Run(param, func(t *testing.T) {
-			_, err := co.Set(param, "test")
-			if err == nil {
-				t.Errorf("expected error for %q", param)
+	for _, tc := range tests {
+		t.Run(tc.path, func(t *testing.T) {
+			co := overriderForTest(t)
+			msg, err := co.Set(tc.path, tc.value)
+			if err != nil {
+				t.Fatalf("Set() error = %v", err)
+			}
+			if !strings.Contains(msg, "restart to apply") {
+				t.Errorf("message = %q, want restart marker", msg)
 			}
 		})
+	}
+	if _, ok := config.LookupKey("tui.nav.keybinds.session_new"); ok {
+		t.Fatal("nonexistent config key unexpectedly registered")
 	}
 }
 
@@ -735,10 +722,9 @@ func TestSet_APIKey_SetsCorrectField(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.provider, func(t *testing.T) {
-			cfg := config.Config{
-				Provider: tt.provider,
-				Model:    "gpt-4o",
-			}
+			cfg := config.DefaultConfig()
+			cfg.Provider = tt.provider
+			cfg.Model = "gpt-4o"
 			cfg.OpenAI.APIKey = "sk-old"
 			cfg.OpenRouter.APIKey = "sk-old"
 			cfg.OpencodeZen.APIKey = "sk-old"
@@ -757,10 +743,9 @@ func TestSet_APIKey_SetsCorrectField(t *testing.T) {
 
 // TestSet_APIKey_OllamaError verifies ollama returns an error.
 func TestSet_APIKey_OllamaError(t *testing.T) {
-	cfg := config.Config{
-		Provider: "ollama",
-		Model:    "llama3.2",
-	}
+	cfg := config.DefaultConfig()
+	cfg.Provider = "ollama"
+	cfg.Model = "llama3.2"
 	co := NewConfigOverrider(&cfg, nil, nil, nil)
 	_, err := co.Set("apikey", "sk-test")
 	if err == nil {
@@ -770,10 +755,9 @@ func TestSet_APIKey_OllamaError(t *testing.T) {
 
 // TestSet_APIKey_UnknownProviderError verifies unknown provider errors.
 func TestSet_APIKey_UnknownProviderError(t *testing.T) {
-	cfg := config.Config{
-		Provider: "unknown",
-		Model:    "gpt-4o",
-	}
+	cfg := config.DefaultConfig()
+	cfg.Provider = "unknown"
+	cfg.Model = "gpt-4o"
 	co := NewConfigOverrider(&cfg, nil, nil, nil)
 	_, err := co.Set("apikey", "sk-test")
 	if err == nil {
@@ -783,10 +767,9 @@ func TestSet_APIKey_UnknownProviderError(t *testing.T) {
 
 // TestSet_APIKey_RecreatesProvider verifies provider pointer is updated.
 func TestSet_APIKey_RecreatesProvider(t *testing.T) {
-	cfg := config.Config{
-		Provider: "openai",
-		Model:    "gpt-4o",
-	}
+	cfg := config.DefaultConfig()
+	cfg.Provider = "openai"
+	cfg.Model = "gpt-4o"
 	cfg.OpenAI.APIKey = "sk-test-123"
 	var prov llm.Provider
 	co := NewConfigOverrider(&cfg, &prov, nil, nil)
@@ -796,6 +779,115 @@ func TestSet_APIKey_RecreatesProvider(t *testing.T) {
 	}
 	if prov == nil {
 		t.Error("provider should not be nil after apikey switch")
+	}
+}
+
+func TestSet_ProviderRebuild_PreservesSessionID(t *testing.T) {
+	tests := []struct {
+		name       string
+		provider   string
+		param      string
+		value      string
+		sessionID  string
+		wantHeader string
+	}{
+		{
+			name:       "api key update",
+			provider:   "opencode_zen",
+			param:      "apikey",
+			value:      "new-key",
+			sessionID:  "sess-runtime",
+			wantHeader: "sess-runtime",
+		},
+		{
+			name:       "provider switch",
+			provider:   "openai",
+			param:      "provider",
+			value:      "opencode_zen",
+			sessionID:  "sess-runtime",
+			wantHeader: "sess-runtime",
+		},
+		{
+			name:       "no session id",
+			provider:   "opencode_zen",
+			param:      "apikey",
+			value:      "new-key",
+			wantHeader: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Buffered + non-blocking send prevents a retried
+			// request from deadlocking the handler goroutine.
+			sessionIDs := make(chan string, 2)
+			srv := httptest.NewServer(http.HandlerFunc(
+				func(w http.ResponseWriter, r *http.Request) {
+					select {
+					case sessionIDs <- r.Header.Get(
+						"X-Opencode-Session",
+					):
+					default:
+					}
+					w.Header().Set(
+						"Content-Type", "application/json",
+					)
+					_, _ = w.Write([]byte(`{
+						"choices": [{
+							"message": {
+								"role": "assistant",
+								"content": "ok"
+							},
+							"finish_reason": "stop"
+						}]
+					}`))
+				},
+			))
+			defer srv.Close()
+
+			cfg := config.DefaultConfig()
+			cfg.Provider = tt.provider
+			cfg.Model = "test-model"
+			cfg.OpenAI.APIKey = "openai-key"
+			cfg.OpencodeZen.APIKey = "old-key"
+			cfg.OpencodeZen.BaseURL = srv.URL
+
+			var opts []OverriderOption
+			if tt.sessionID != "" {
+				opts = append(opts, WithSessionID(tt.sessionID))
+			}
+
+			var prov llm.Provider
+			co := NewConfigOverrider(&cfg, &prov, nil, nil, opts...)
+			if _, err := co.Set(tt.param, tt.value); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+
+			_, err := prov.Chat(
+				context.Background(),
+				llm.ChatRequest{
+					Messages: []llm.Message{{
+						Role:    "user",
+						Content: "hello",
+					}},
+				},
+			)
+			if err != nil {
+				t.Fatalf("Chat: %v", err)
+			}
+
+			select {
+			case got := <-sessionIDs:
+				if got != tt.wantHeader {
+					t.Errorf(
+						"X-Opencode-Session = %q, want %q",
+						got, tt.wantHeader,
+					)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for chat request")
+			}
+		})
 	}
 }
 
@@ -850,12 +942,437 @@ func TestSetToolEnabled_Message(t *testing.T) {
 	}
 }
 
-// TestSetContext_UnknownParam verifies setContext returns error
-// for unknown params.
-func TestSetContext_UnknownParam(t *testing.T) {
+// TestSet_UnknownNestedConfigPath verifies unknown nested paths are rejected.
+func TestSet_UnknownNestedConfigPath(t *testing.T) {
 	co := overriderForTest(t)
-	_, err := co.setContext("context.bogus", "value")
+	_, err := co.Set("context.bogus", "value")
 	if err == nil {
-		t.Fatal("expected error for unknown context param")
+		t.Fatal("expected error for unknown config path")
+	}
+}
+
+func TestConfigOverrider_SetMany_AppliesProviderAndModel(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "ollama"
+	cfg.Model = "llama3"
+	var provider llm.Provider = &fakeProvider{name: "ollama"}
+	co := NewConfigOverrider(&cfg, &provider, nil, nil)
+
+	msg, err := co.SetMany(
+		[]string{"provider", "model"},
+		[]string{"ollama", "llama3.2"}, SetOptions{},
+	)
+	if err != nil {
+		t.Fatalf("SetMany: %v", err)
+	}
+	if cfg.Model != "llama3.2" {
+		t.Errorf("want llama3.2, got %q", cfg.Model)
+	}
+	if provider.Name() != "ollama" {
+		t.Errorf("want ollama provider, got %q", provider.Name())
+	}
+	if strings.Contains(msg, "NOT saved") {
+		t.Errorf("unexpected missing-writer warning: %q", msg)
+	}
+}
+
+func TestConfigOverrider_SetMany_AppliesReasoningEffort(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "openai"
+	cfg.Model = "gpt-6.2-sol"
+	cfg.OpenAI.APIKey = "test-key"
+	var provider llm.Provider = &fakeProvider{name: "openai"}
+	var writes []string
+	co := NewConfigOverrider(
+		&cfg, &provider, nil, nil,
+		WithConfigWriter(func(
+			path string, _ []byte, _ bool, _ string, _ bool,
+		) (string, error) {
+			writes = append(writes, path)
+			return "/tmp/config.yaml", nil
+		}),
+	)
+	path := `models["gpt-6.2-sol"].reasoning_effort`
+
+	_, err := co.SetMany(
+		[]string{"provider", "model", path},
+		[]string{"openai", "gpt-6.2-sol", "high"}, SetOptions{},
+	)
+	if err != nil {
+		t.Fatalf("SetMany: %v", err)
+	}
+	if got := cfg.Models["gpt-6.2-sol"].ReasoningEffort; got != "high" {
+		t.Errorf("want high, got %q", got)
+	}
+	if len(writes) != 1 || writes[0] != path {
+		t.Errorf("want changed reasoning path persisted, got %v", writes)
+	}
+}
+
+func TestConfigOverrider_SetReasoningEffort_AppliesLive(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "openai"
+	cfg.Model = "gpt-6-luna"
+	cfg.OpenAI.APIKey = "test-key"
+	var provider llm.Provider = &fakeProvider{name: "openai"}
+	var mutation ConfigMutation
+	co := NewConfigOverrider(
+		&cfg, &provider, nil, nil,
+		WithConfigMutationObservers(func(m ConfigMutation) error {
+			mutation = m
+			return nil
+		}, nil),
+	)
+	path := `models["gpt-6-luna"].reasoning_effort`
+
+	if _, err := co.Set(path, "high"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if got := cfg.Models["gpt-6-luna"].ReasoningEffort; got != "high" {
+		t.Errorf("want high, got %q", got)
+	}
+	if mutation.Apply != "live" {
+		t.Errorf("want live audit status, got %q", mutation.Apply)
+	}
+
+	if _, err := co.Unset(path); err != nil {
+		t.Fatalf("Unset: %v", err)
+	}
+	if cfg.Models["gpt-6-luna"].ReasoningEffort != "" {
+		t.Errorf("reasoning override was not cleared: %+v", cfg.Models)
+	}
+	if mutation.Apply != "live" {
+		t.Errorf("want live unset audit status, got %q", mutation.Apply)
+	}
+}
+
+func TestConfigOverrider_SetMany_ProviderBuildFails_KeepsOldProvider(
+	t *testing.T,
+) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "ollama"
+	cfg.Model = "llama3"
+	var provider llm.Provider = &fakeProvider{name: "ollama"}
+	co := NewConfigOverrider(&cfg, &provider, nil, nil)
+
+	_, err := co.SetMany(
+		[]string{"provider", "model"},
+		[]string{"openai", "gpt-4o"},
+		SetOptions{SessionOnly: true},
+	)
+	if err == nil {
+		t.Fatal("expected provider build error")
+	}
+	if cfg.Provider != "ollama" || cfg.Model != "llama3" {
+		t.Errorf("config changed after provider build failure: %+v", cfg)
+	}
+	if provider.Name() != "ollama" {
+		t.Errorf("want old provider, got %q", provider.Name())
+	}
+}
+
+func TestConfigOverrider_SetMany_InvalidReasoning_LeavesConfig(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "openai"
+	cfg.Model = "gpt-6-luna"
+	cfg.OpenAI.APIKey = "test-key"
+	var provider llm.Provider = &fakeProvider{name: "openai"}
+	co := NewConfigOverrider(&cfg, &provider, nil, nil)
+
+	_, err := co.SetMany(
+		[]string{"provider", "model", `models["gpt-6-luna"].reasoning_effort`},
+		[]string{"openai", "gpt-6-luna", "extreme"},
+		SetOptions{SessionOnly: true},
+	)
+	if err == nil {
+		t.Fatal("expected invalid effort error")
+	}
+	if cfg.Model != "gpt-6-luna" || cfg.Models != nil {
+		t.Errorf("config changed after validation failure: %+v", cfg.Models)
+	}
+	if provider.Name() != "openai" {
+		t.Errorf("provider changed after validation failure: %q", provider.Name())
+	}
+}
+
+func TestConfigOverrider_SetMany_PersistsChangedKeys(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "ollama"
+	cfg.Model = "llama3"
+	var provider llm.Provider = &fakeProvider{name: "ollama"}
+	var writes []string
+	metaUpdates := 0
+	co := NewConfigOverrider(
+		&cfg, &provider, nil, nil,
+		WithConfigWriter(func(
+			path string, _ []byte, _ bool, _ string, _ bool,
+		) (string, error) {
+			writes = append(writes, path)
+			return "/tmp/shmorby.yaml", nil
+		}),
+		WithSessionMetaUpdater(func() { metaUpdates++ }),
+	)
+
+	msg, err := co.SetMany(
+		[]string{"provider", "model"},
+		[]string{"ollama", "llama3.2"}, SetOptions{},
+	)
+	if err != nil {
+		t.Fatalf("SetMany: %v", err)
+	}
+	if len(writes) != 1 || writes[0] != "model" {
+		t.Errorf("want changed model written, got %v", writes)
+	}
+	if metaUpdates != 1 {
+		t.Errorf("want one metadata update, got %d", metaUpdates)
+	}
+	if !strings.Contains(msg, "saved to /tmp/shmorby.yaml") {
+		t.Errorf("want saved confirmation, got %q", msg)
+	}
+}
+
+func TestConfigOverrider_SetMany_UnsetsReasoningDefault(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "ollama"
+	cfg.Model = "llama3"
+	cfg.Models = map[string]config.ModelOverride{
+		"llama3": {ReasoningEffort: "high"},
+	}
+	var provider llm.Provider = &fakeProvider{name: "ollama"}
+	co := NewConfigOverrider(&cfg, &provider, nil, nil)
+
+	_, err := co.SetMany(
+		[]string{"provider", "model", `models["llama3"].reasoning_effort`},
+		[]string{"ollama", "llama3", ""},
+		SetOptions{SessionOnly: true},
+	)
+	if err != nil {
+		t.Fatalf("SetMany: %v", err)
+	}
+	if cfg.Models["llama3"].ReasoningEffort != "" {
+		t.Errorf("reasoning override was not removed: %+v", cfg.Models)
+	}
+}
+
+func TestConfigOverrider_SetMany_Unchanged_SkipsWritesAndMetadata(
+	t *testing.T,
+) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "ollama"
+	cfg.Model = "llama3"
+	cfg.Models = map[string]config.ModelOverride{
+		"llama3": {ReasoningEffort: ""},
+	}
+	var provider llm.Provider = &fakeProvider{name: "ollama"}
+	writes, updates := 0, 0
+	co := NewConfigOverrider(
+		&cfg, &provider, nil, nil,
+		WithConfigWriter(func(
+			string, []byte, bool, string, bool,
+		) (string, error) {
+			writes++
+			return "/tmp/config.yaml", nil
+		}),
+		WithSessionMetaUpdater(func() { updates++ }),
+	)
+
+	_, err := co.SetMany(
+		[]string{"provider", "model", `models["llama3"].reasoning_effort`},
+		[]string{"ollama", "llama3", ""}, SetOptions{},
+	)
+	if !errors.Is(err, ErrModelSelectionUnchanged) {
+		t.Errorf("want unchanged sentinel, got %v", err)
+	}
+	if writes != 0 || updates != 0 {
+		t.Errorf("want no writes or metadata updates, got %d and %d",
+			writes, updates)
+	}
+}
+
+func TestConfigOverrider_SetMany_WritePreflightFailure_NoMutation(
+	t *testing.T,
+) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "ollama"
+	cfg.Model = "llama3"
+	var provider llm.Provider = &fakeProvider{name: "ollama"}
+	writes := 0
+	co := NewConfigOverrider(
+		&cfg, &provider, nil, nil,
+		WithConfigWriter(func(
+			string, []byte, bool, string, bool,
+		) (string, error) {
+			writes++
+			return "/tmp/config.yaml", nil
+		}),
+		WithConfigWriteCheck(func(
+			string, []byte, string, bool,
+		) error {
+			return errors.New("stale config")
+		}),
+	)
+
+	_, err := co.SetMany(
+		[]string{"provider", "model"},
+		[]string{"ollama", "llama3.2"}, SetOptions{},
+	)
+	if err == nil {
+		t.Fatal("expected preflight error")
+	}
+	if cfg.Model != "llama3" || provider.Name() != "ollama" || writes != 0 {
+		t.Errorf("preflight changed live state or wrote config: %q, %q, %d",
+			cfg.Model, provider.Name(), writes)
+	}
+}
+
+func TestConfigOverrider_SetMany_UnsetPreflightFailure_NoMutation(
+	t *testing.T,
+) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "ollama"
+	cfg.Model = "llama3"
+	cfg.Models = map[string]config.ModelOverride{
+		"llama3": {ReasoningEffort: "high"},
+	}
+	var provider llm.Provider = &fakeProvider{name: "ollama"}
+	writes := 0
+	co := NewConfigOverrider(
+		&cfg, &provider, nil, nil,
+		WithConfigWriter(func(
+			string, []byte, bool, string, bool,
+		) (string, error) {
+			writes++
+			return "/tmp/config.yaml", nil
+		}),
+		WithConfigUnsetter(func(
+			string, string, bool,
+		) (bool, string, error) {
+			return true, "/tmp/config.yaml", nil
+		}),
+		WithConfigUnsetCheck(func(string, string, bool) error {
+			return errors.New("stale config")
+		}),
+	)
+
+	_, err := co.SetMany(
+		[]string{"provider", "model", `models["llama3"].reasoning_effort`},
+		[]string{"ollama", "llama3", ""}, SetOptions{},
+	)
+	if err == nil {
+		t.Fatal("expected unset preflight error")
+	}
+	if cfg.Models["llama3"].ReasoningEffort != "high" || writes != 0 {
+		t.Errorf("preflight changed config or wrote file: %+v, %d",
+			cfg.Models, writes)
+	}
+}
+
+func TestConfigOverrider_SetMany_RejectsDuplicateAndUnsupportedPaths(
+	t *testing.T,
+) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "ollama"
+	cfg.Model = "llama3"
+	var provider llm.Provider = &fakeProvider{name: "ollama"}
+	co := NewConfigOverrider(&cfg, &provider, nil, nil)
+	for _, tc := range []struct {
+		name   string
+		paths  []string
+		values []string
+	}{
+		{
+			name:   "duplicate",
+			paths:  []string{"provider", "provider"},
+			values: []string{"ollama", "ollama"},
+		},
+		{
+			name:   "unsupported",
+			paths:  []string{"provider", "agent.default"},
+			values: []string{"ollama", "chat"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := co.SetMany(
+				tc.paths, tc.values, SetOptions{SessionOnly: true},
+			); err == nil {
+				t.Fatal("expected path error")
+			}
+		})
+	}
+}
+
+func TestConfigOverrider_SetMany_WriterOnly_UnsetUsesEmptyValueFallback(
+	t *testing.T,
+) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "ollama"
+	cfg.Model = "llama3"
+	cfg.Models = map[string]config.ModelOverride{
+		"llama3": {ReasoningEffort: "high"},
+	}
+	var provider llm.Provider = &fakeProvider{name: "ollama"}
+	writes := 0
+	writePath := ""
+	var writeValue []byte
+	co := NewConfigOverrider(
+		&cfg, &provider, nil, nil,
+		WithConfigWriter(func(
+			path string, value []byte, _ bool, _ string, _ bool,
+		) (string, error) {
+			writes++
+			writePath, writeValue = path, value
+			return "/tmp/config.yaml", nil
+		}),
+	)
+
+	msg, err := co.SetMany(
+		[]string{"provider", "model", `models["llama3"].reasoning_effort`},
+		[]string{"ollama", "llama3", ""}, SetOptions{},
+	)
+	if err != nil {
+		t.Fatalf("SetMany: %v", err)
+	}
+	if !strings.Contains(msg, "saved to /tmp/config.yaml") {
+		t.Errorf("want saved confirmation, got %q", msg)
+	}
+	if writes != 1 ||
+		writePath != `models["llama3"].reasoning_effort` ||
+		string(writeValue) != `""` {
+		t.Errorf("want empty value fallback for %s, got %d writes %s %q",
+			`models["llama3"].reasoning_effort`, writes, writePath,
+			writeValue)
+	}
+	if cfg.Models["llama3"].ReasoningEffort != "" {
+		t.Errorf("live reasoning value was not cleared: %+v", cfg.Models)
+	}
+}
+
+func TestConfigOverrider_SetMany_WriteFailure_KeepsLiveValues(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Provider = "ollama"
+	cfg.Model = "llama3"
+	var provider llm.Provider = &fakeProvider{name: "ollama"}
+	co := NewConfigOverrider(
+		&cfg, &provider, nil, nil,
+		WithConfigWriter(func(
+			string, []byte, bool, string, bool,
+		) (string, error) {
+			return "", errors.New("disk full")
+		}),
+	)
+
+	msg, err := co.SetMany(
+		[]string{"provider", "model"},
+		[]string{"ollama", "llama3.2"}, SetOptions{},
+	)
+	if err != nil {
+		t.Fatalf("SetMany: %v", err)
+	}
+	if cfg.Model != "llama3.2" || provider.Name() != "ollama" {
+		t.Errorf("live selection not applied: model=%q provider=%q",
+			cfg.Model, provider.Name())
+	}
+	if !strings.Contains(msg, "applied; NOT saved: disk full") {
+		t.Errorf("want persistence failure, got %q", msg)
 	}
 }

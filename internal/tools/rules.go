@@ -3,14 +3,12 @@ package tools
 import (
 	"regexp"
 	"strings"
+
+	"shmorby/internal/config"
 )
 
-// PermissionRule maps a command glob pattern to an action.
-type PermissionRule struct {
-	Match  string `yaml:"match"`
-	Action string `yaml:"action"`
-	Reason string `yaml:"reason"`
-}
+// PermissionRule aliases config.PermissionRule for compatibility.
+type PermissionRule = config.PermissionRule
 
 // RuleSet holds ordered rules evaluated top-to-bottom, first match wins.
 type RuleSet struct {

@@ -3,13 +3,16 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"shmorby/internal/backend"
 	"shmorby/internal/llm"
+	"shmorby/internal/secret"
 	"shmorby/internal/session"
+	"shmorby/internal/tools"
 )
 
 type testProvider struct{}
@@ -46,6 +49,23 @@ func (testProvider) ModelInfo(
 	string,
 ) (llm.ModelInfo, error) {
 	return llm.ModelInfo{}, nil
+}
+
+func TestInProcess_PublishesConfigUpdated(t *testing.T) {
+	impl := NewBackend(Config{MaxIterations: 1})
+	events, err := impl.Subscribe(context.Background(), backend.EventFilter{})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	data := json.RawMessage(`{"key":"context.mode","value_redacted":"auto"}`)
+	if err := impl.PublishConfigUpdated("session-config", data); err != nil {
+		t.Fatalf("PublishConfigUpdated: %v", err)
+	}
+	got := receiveAppEvent(t, events)
+	if got.Type != backend.EventConfigUpdated ||
+		got.SessionID != "session-config" || string(got.Data) != string(data) {
+		t.Errorf("event = %+v, want config.updated with data", got)
+	}
 }
 
 func TestInProcess_SubmitInputPublishesContractEvents(t *testing.T) {
@@ -205,6 +225,73 @@ func TestInProcess_SubmitInput_NonStreamingEmitsFinalOnly(t *testing.T) {
 	}
 }
 
+func TestInProcess_SubmitInputPublishesTerminalErrorEvents(
+	t *testing.T,
+) {
+	tests := []struct {
+		name      string
+		provider  llm.Provider
+		cancelled bool
+		want      backend.EventType
+	}{
+		{
+			name:     "provider failure",
+			provider: failingProvider{},
+			want:     backend.EventInputFailed,
+		},
+		{
+			name:      "cancelled context",
+			provider:  failingProvider{},
+			cancelled: true,
+			want:      backend.EventInputCancelled,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sess := session.New()
+			impl := NewBackend(Config{
+				Provider: tt.provider,
+				Session:  sess,
+				Mode:     "chat",
+				Model:    "model-test",
+			})
+			events, err := impl.Subscribe(context.Background(),
+				backend.EventFilter{SessionID: sess.ID()})
+			if err != nil {
+				t.Fatalf("Subscribe: %v", err)
+			}
+
+			ctx := context.Background()
+			if tt.cancelled {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			if _, err := impl.SubmitInput(ctx, sess.ID(), backend.Input{
+				ID: "input-error", Text: "fail",
+			}); err == nil {
+				t.Fatal("SubmitInput succeeded, want error")
+			}
+
+			for {
+				event := receiveAppEvent(t, events)
+				if event.Type != tt.want {
+					continue
+				}
+				var data map[string]string
+				if err := json.Unmarshal(event.Data, &data); err != nil {
+					t.Fatalf("decode terminal event: %v", err)
+				}
+				if data["error"] == "" {
+					t.Fatal("terminal event has no error payload")
+				}
+
+				break
+			}
+		})
+	}
+}
+
 func TestInProcess_InMemorySessionMetadataIsPerSession(t *testing.T) {
 	impl := NewBackend(Config{
 		Mode: "operate", Model: "default-model",
@@ -256,5 +343,156 @@ func receiveAppEvent(t *testing.T, events <-chan backend.Event) backend.Event {
 	case <-time.After(time.Second * 2):
 		t.Fatal("timed out waiting for backend event")
 		return backend.Event{}
+	}
+}
+
+// secretProbeTool reports whether a secret handler is on ctx.
+type secretProbeTool struct {
+	seen chan bool
+}
+
+type failingProvider struct{}
+
+func (failingProvider) Name() string { return "failing" }
+
+func (failingProvider) Chat(
+	context.Context, llm.ChatRequest,
+) (llm.ChatResponse, error) {
+	return llm.ChatResponse{}, errors.New("provider failed")
+}
+
+func (failingProvider) ChatStream(
+	context.Context, llm.ChatRequest,
+) (<-chan llm.StreamEvent, error) {
+	return nil, errors.New("provider failed")
+}
+
+func (failingProvider) ModelInfo(
+	context.Context, string,
+) (llm.ModelInfo, error) {
+	return llm.ModelInfo{}, nil
+}
+
+func (s *secretProbeTool) Name() string { return "secret_probe" }
+
+func (s *secretProbeTool) Description() string { return "probe" }
+
+func (s *secretProbeTool) Parameters() json.RawMessage {
+	return json.RawMessage(`{"type":"object"}`)
+}
+
+func (s *secretProbeTool) PermLevel() string { return "allow" }
+
+func (s *secretProbeTool) Run(
+	ctx context.Context, _ json.RawMessage,
+) (string, error) {
+	s.seen <- secret.HandlerFrom(ctx) != nil
+
+	return "ok", nil
+}
+
+// toolStepProvider requests a tool call until a tool result is
+// present in the conversation.
+type toolStepProvider struct{}
+
+func (p *toolStepProvider) Name() string { return "test" }
+
+func (p *toolStepProvider) Chat(
+	_ context.Context, req llm.ChatRequest,
+) (llm.ChatResponse, error) {
+	if len(req.Messages) > 0 {
+		last := req.Messages[len(req.Messages)-1]
+		if last.Role == "tool" {
+			return llm.ChatResponse{
+				Message: llm.Message{
+					Role: "assistant", Content: "done",
+				},
+			}, nil
+		}
+	}
+
+	return llm.ChatResponse{
+		Message: llm.Message{Role: "assistant"},
+		ToolCalls: []llm.ToolCall{{
+			ID: "c1", Name: "secret_probe", Args: `{}`,
+		}},
+	}, nil
+}
+
+func (p *toolStepProvider) ChatStream(
+	context.Context, llm.ChatRequest,
+) (<-chan llm.StreamEvent, error) {
+	return nil, nil
+}
+
+func (p *toolStepProvider) ModelInfo(
+	context.Context, string,
+) (llm.ModelInfo, error) {
+	return llm.ModelInfo{}, nil
+}
+
+// TestInProcess_SubmitInput_SecretHandlerOnContext checks the handler
+// reaches tools through the turn context.
+func TestInProcess_SubmitInput_SecretHandlerOnContext(t *testing.T) {
+	store, err := session.NewStore(
+		filepath.Join(t.TempDir(), "sessions.db"),
+	)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	probe := &secretProbeTool{seen: make(chan bool, 4)}
+	reg := tools.NewRegistry()
+	if err := reg.Register(probe); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	impl := NewBackend(Config{
+		Provider:      &toolStepProvider{},
+		ProviderName:  "test",
+		SessionStore:  store,
+		Registry:      reg,
+		Mode:          "operate",
+		Model:         "model-test",
+		MaxIterations: 3,
+	})
+	sess, err := impl.CreateSession(
+		context.Background(), backend.SessionSpec{
+			Directory: t.TempDir(),
+			AgentMode: "operate",
+			Provider:  "test",
+			Model:     "model-test",
+		},
+	)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	handler := func(
+		context.Context, secret.Prompt,
+	) (secret.Response, error) {
+		return secret.Response{Value: []byte("x")}, nil
+	}
+	if _, err := impl.SubmitInput(
+		context.Background(), sess.Meta.ID, backend.Input{
+			Text:          "go",
+			SecretHandler: handler,
+		},
+	); err != nil {
+		t.Fatalf("SubmitInput: %v", err)
+	}
+	if seen := <-probe.seen; !seen {
+		t.Error("secret handler missing from tool context")
+	}
+
+	if _, err := impl.SubmitInput(
+		context.Background(), sess.Meta.ID,
+		backend.Input{Text: "go again"},
+	); err != nil {
+		t.Fatalf("SubmitInput without handler: %v", err)
+	}
+	if seen := <-probe.seen; seen {
+		t.Error("nil handler should not be installed")
 	}
 }

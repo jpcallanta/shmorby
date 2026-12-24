@@ -666,8 +666,8 @@ func TestOpenAIChat_RetryExhaustion(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error after retry exhaustion, got nil")
 	}
-	if !strings.Contains(err.Error(), "retries") {
-		t.Errorf("want error containing 'retries', got: %v", err)
+	if !strings.Contains(err.Error(), "retryable status") {
+		t.Errorf("want retryable status error, got: %v", err)
 	}
 	if attempts != 3 {
 		t.Errorf("want 3 attempts, got %d", attempts)
@@ -872,6 +872,9 @@ func TestOpenAIChatStream_HTTPError(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected error for HTTP 401, got nil")
+	}
+	if !strings.Contains(err.Error(), "openai returned status 401") {
+		t.Errorf("want status error, got %v", err)
 	}
 }
 

@@ -10,7 +10,6 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"shmorby/internal/llm"
-	"shmorby/internal/tui/styles"
 )
 
 // partialANSI matches ANSI escape sequences with an optional final
@@ -44,6 +43,9 @@ func (m Model) renderStatus() string {
 	if m.provider != nil {
 		providerName = m.provider.Name()
 	}
+	if providerName == "opencode_zen" && llm.IsOpenCodeGoModel(m.model) {
+		providerName = llm.OpenCodeGoPlatform
+	}
 	modeStyle := m.theme.ModeOperate
 	if m.mode == "diagnose" {
 		modeStyle = m.theme.ModeDiag
@@ -69,7 +71,16 @@ func (m Model) renderStatus() string {
 		m.theme.StatusKey.Render("model:")+
 			" "+m.theme.StatusValue.Render(m.model),
 	)
-	if m.selectionMode {
+	if m.configOverrider != nil {
+		cfg := m.configOverrider.Config()
+		if effort := llm.EffectiveReasoningEffort(cfg, m.model); effort != "" {
+			parts = append(parts,
+				m.theme.StatusKey.Render("reasoning:")+" "+
+					m.theme.StatusValue.Render(effort),
+			)
+		}
+	}
+	if m.viewport.SelectionMode() {
 		parts = append(parts,
 			m.theme.StatusKey.Render("mode:")+
 				" "+m.theme.StatusValue.Render("[SELECT]"),
@@ -145,13 +156,13 @@ func (m Model) renderLogEntry(entry LogEntry) string {
 func logLevelStyle(l slog.Level) (string, lipgloss.Style) {
 	switch {
 	case l <= slog.LevelDebug:
-		return "[·]", lipgloss.NewStyle().Foreground(styles.Overlay2)
+		return "[·]", lipgloss.NewStyle().Foreground(Overlay2)
 	case l >= slog.LevelError:
-		return "[✗]", lipgloss.NewStyle().Foreground(styles.Red)
+		return "[✗]", lipgloss.NewStyle().Foreground(Red)
 	case l >= slog.LevelWarn:
-		return "[!]", lipgloss.NewStyle().Foreground(styles.Yellow)
+		return "[!]", lipgloss.NewStyle().Foreground(Yellow)
 	default:
-		return "[i]", lipgloss.NewStyle().Foreground(styles.Sapphire)
+		return "[i]", lipgloss.NewStyle().Foreground(Sapphire)
 	}
 }
 
@@ -204,7 +215,7 @@ func logSep(width int, label string) string {
 		suffixLen = 0
 	}
 	suffix := strings.Repeat("─", suffixLen)
-	return lipgloss.NewStyle().Foreground(styles.Sapphire).Render(
+	return lipgloss.NewStyle().Foreground(Sapphire).Render(
 		prefix+" "+label+" "+suffix,
 	) + "\n"
 }

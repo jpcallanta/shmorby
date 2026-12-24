@@ -203,8 +203,8 @@ func TestListModels_Zen_GoModelQueriesGoEndpoint(t *testing.T) {
 	if len(models) != 1 {
 		t.Fatalf("want 1 model, got %d", len(models))
 	}
-	if models[0].ID != "mimo-v2.5" {
-		t.Errorf("want mimo-v2.5, got %s", models[0].ID)
+	if models[0].ID != "opencode-go/mimo-v2.5" {
+		t.Errorf("want opencode-go/mimo-v2.5, got %s", models[0].ID)
 	}
 }
 
@@ -239,8 +239,8 @@ func TestListModels_Zen_ModelSwitchQueriesGoEndpoint(t *testing.T) {
 	if len(models) != 1 {
 		t.Fatalf("want 1 model, got %d", len(models))
 	}
-	if models[0].ID != "mimo-v2.5" {
-		t.Errorf("want mimo-v2.5, got %s", models[0].ID)
+	if models[0].ID != "opencode-go/mimo-v2.5" {
+		t.Errorf("want opencode-go/mimo-v2.5, got %s", models[0].ID)
 	}
 }
 
